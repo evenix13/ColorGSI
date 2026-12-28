@@ -23,12 +23,34 @@ for arg in "$@"; do
     esac
 done
 
-BB="$(command -v busybox 2>/dev/null || true)"
-if [ -z "$BB" ] && [ -x /data/adb/ksu/bin/busybox ]; then
-    BB="/data/adb/ksu/bin/busybox"
+BB=""
+if command -v find_busybox >/dev/null 2>&1; then
+    BB="$(find_busybox 2>/dev/null || true)"
+fi
+if [ -z "$BB" ]; then
+    for c in \
+        /data/adb/ksu/bin/busybox \
+        /data/adb/magisk/busybox \
+        /data/adb/ap/bin/busybox \
+        /debug_ramdisk/.magisk/busybox \
+        /debug_ramdisk/busybox \
+        /sbin/busybox \
+        /system/bin/busybox \
+        /system/xbin/busybox \
+        "$(command -v busybox 2>/dev/null || true)"; do
+        if [ -n "$c" ] && [ -x "$c" ]; then
+            BB="$c"
+            break
+        fi
+    done
 fi
 
-echo "=== Безопасный выход из контейнера GSI -> ColorOS 17 ==="
+HOST_OS_LABEL="хостовую ОС"
+if command -v detect_host_os >/dev/null 2>&1; then
+    HOST_OS_LABEL="$(detect_host_os)"
+fi
+
+echo "=== Безопасный выход из контейнера GSI -> ${HOST_OS_LABEL} ==="
 
 # Запоминаем PID watchdog, чтобы не убить вызывающий процесс при --from-watchdog
 WD_SKIP_PID=""
@@ -178,9 +200,20 @@ for tag in SurfaceFlinger AString libbinder.Parcel MediaCodecList AidlConversion
 done
 if [ -f "$FLAGS_DIR/orig_crypto_props" ]; then
     RP_BIN=""
-    for c in /data/adb/ksu/bin/resetprop /data/adb/magisk/resetprop "$(command -v resetprop 2>/dev/null || true)"; do
-        if [ -n "$c" ] && [ -x "$c" ]; then RP_BIN="$c"; break; fi
-    done
+    if command -v find_resetprop >/dev/null 2>&1; then
+        RP_BIN="$(find_resetprop 2>/dev/null || true)"
+    fi
+    if [ -z "$RP_BIN" ]; then
+        for c in \
+            /data/adb/ksu/bin/resetprop \
+            /data/adb/magisk/resetprop \
+            /data/adb/ap/bin/resetprop \
+            /debug_ramdisk/resetprop \
+            /sbin/resetprop \
+            "$(command -v resetprop 2>/dev/null || true)"; do
+            if [ -n "$c" ] && [ -x "$c" ]; then RP_BIN="$c"; break; fi
+        done
+    fi
     if [ -n "$RP_BIN" ]; then
         read -r orig_ct orig_cs < "$FLAGS_DIR/orig_crypto_props" || true
         [ -n "${orig_ct:-}" ] && { "$RP_BIN" -n ro.crypto.type "$orig_ct" 2>/dev/null || "$RP_BIN" ro.crypto.type "$orig_ct" 2>/dev/null || true; }
@@ -192,8 +225,8 @@ fi
 # 6. Итоговый статус готовности к безопасной перезагрузке
 REMAINING="$(awk -v base="$STAGE_DIR" 'index($2, base) == 1 {print $2}' /proc/mounts 2>/dev/null || true)"
 if [ -z "$REMAINING" ] && [ "$LOCK_OK" -eq 1 ]; then
-    echo "[return] ГОТОВО: все точки монтирования сняты, SELinux=$se_now, состояние блокировки ColorOS цело."
-    echo "[return] Устройство полностью готово к безопасной перезагрузке в ColorOS (команда: reboot)."
+    echo "[return] ГОТОВО: все точки монтирования сняты, SELinux=$se_now, состояние блокировки ${HOST_OS_LABEL} цело."
+    echo "[return] Устройство полностью готово к безопасной перезагрузке в ${HOST_OS_LABEL} (команда: reboot)."
     exit 0
 else
     echo "[return] ВНИМАНИЕ: остались активные точки монтирования или предупреждения целостности:"

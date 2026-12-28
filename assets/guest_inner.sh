@@ -15,9 +15,18 @@ FLAGS_DIR="$STAGE_DIR/flags"
 LOOPS_LIST="$STAGE_DIR/apex_loops.list"
 INNER_LOG="/data/local/tmp/gsi_inner.log"
 
-# Поиск busybox
+# Поиск busybox (KernelSU / Magisk / APatch / debug_ramdisk / sbin / system)
 BB=""
-for c in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /system/bin/busybox "$(command -v busybox 2>/dev/null || true)"; do
+for c in \
+    /data/adb/ksu/bin/busybox \
+    /data/adb/magisk/busybox \
+    /data/adb/ap/bin/busybox \
+    /debug_ramdisk/.magisk/busybox \
+    /debug_ramdisk/busybox \
+    /sbin/busybox \
+    /system/bin/busybox \
+    /system/xbin/busybox \
+    "$(command -v busybox 2>/dev/null || true)"; do
     if [ -n "$c" ] && [ -x "$c" ]; then
         BB="$c"
         break
@@ -32,7 +41,61 @@ log() {
     echo "$(date '+%F %T' 2>/dev/null || echo TIME) [guest_inner] $*"
 }
 
-log "=== Вход в изолированный mount namespace (realme 15 Pro 5G -> GSI) ==="
+# Определяем хостовую ОС и модель ДО pivot_root (читаем host_info.txt из switch_to_gsi.sh или вычисляем через getprop)
+HOST_OS_NAME=""
+HOST_DEV_SUBTITLE=""
+if [ -r "$STAGE_DIR/host_info.txt" ]; then
+    HOST_OS_NAME="$(sed -n '1p' "$STAGE_DIR/host_info.txt" 2>/dev/null | tr -d '\r\n' || true)"
+    HOST_DEV_SUBTITLE="$(sed -n '2p' "$STAGE_DIR/host_info.txt" 2>/dev/null | tr -d '\r\n' || true)"
+fi
+if [ -z "$HOST_OS_NAME" ]; then
+    _rel="$(getprop ro.build.version.release 2>/dev/null | tr -d '\r\n' || true)"
+    _oplus="$(getprop ro.build.version.oplusrom 2>/dev/null | tr -d '\r\n' || true)"
+    _mios="$(getprop ro.mi.os.version.name 2>/dev/null | tr -d '\r\n' || true)"
+    _miui="$(getprop ro.miui.ui.version.name 2>/dev/null | tr -d '\r\n' || true)"
+    _vivo="$(getprop ro.vivo.os.build.display.id 2>/dev/null | tr -d '\r\n' || true)"
+    _mfr="$(getprop ro.product.manufacturer 2>/dev/null | tr -d '\r\n' | tr 'A-Z' 'a-z' || true)"
+    _brand="$(getprop ro.product.brand 2>/dev/null | tr -d '\r\n' | tr 'A-Z' 'a-z' || true)"
+    _model="$(getprop ro.product.model 2>/dev/null | tr -d '\r\n' || true)"
+    _os="Android"
+    if [ "$_brand" = "oneplus" ] || [ "$_mfr" = "oneplus" ]; then
+        _os="OxygenOS"
+    elif [ -n "$_oplus" ] || [ "$_brand" = "realme" ] || [ "$_mfr" = "realme" ] || [ "$_brand" = "oppo" ] || [ "$_mfr" = "oppo" ] || [ "$_model" = "RMX5101" ]; then
+        _os="ColorOS"
+    elif [ -n "$_mios" ]; then
+        _os="HyperOS"
+    elif [ -n "$_miui" ] || [ "$_brand" = "xiaomi" ] || [ "$_brand" = "redmi" ] || [ "$_brand" = "poco" ] || [ "$_mfr" = "xiaomi" ]; then
+        case "$_miui" in
+            V816*|OS*) _os="HyperOS" ;;
+            *) _os="MIUI" ;;
+        esac
+    elif [ -n "$_vivo" ] || [ "$_brand" = "vivo" ] || [ "$_brand" = "iqoo" ] || [ "$_mfr" = "vivo" ]; then
+        _os="OriginOS"
+    elif [ "$_brand" = "nothing" ] || [ "$_mfr" = "nothing" ]; then
+        _os="Nothing OS"
+    elif [ "$_brand" = "google" ] || [ "$_mfr" = "google" ]; then
+        _os="Pixel Android"
+    elif [ "$_brand" = "motorola" ] || [ "$_mfr" = "motorola" ]; then
+        _os="HelloUI"
+    fi
+    HOST_OS_NAME="${_os}${_rel:+ ${_rel}}"
+fi
+if [ -z "$HOST_DEV_SUBTITLE" ]; then
+    _model="$(getprop ro.product.model 2>/dev/null | tr -d '\r\n' || true)"
+    _dev="$(getprop ro.product.device 2>/dev/null | tr -d '\r\n' || true)"
+    _soc="$(getprop ro.board.platform 2>/dev/null | tr -d '\r\n' || true)"
+    [ -n "$_soc" ] || _soc="$(getprop ro.hardware 2>/dev/null | tr -d '\r\n' || true)"
+    if [ -n "$_model" ] && [ -n "$_dev" ] && [ "$_model" != "$_dev" ]; then
+        HOST_DEV_SUBTITLE="${_model} · ${_dev}"
+    else
+        HOST_DEV_SUBTITLE="${_model:-${_dev:-ARM64}}"
+    fi
+    if [ -n "$_soc" ] && [ "${#_soc}" -le 16 ] && [ "$_soc" != "$_model" ] && [ "$_soc" != "$_dev" ]; then
+        HOST_DEV_SUBTITLE="${HOST_DEV_SUBTITLE} · ${_soc}"
+    fi
+fi
+
+log "=== Вход в изолированный mount namespace (${HOST_OS_NAME} · ${HOST_DEV_SUBTITLE} -> GSI) ==="
 
 # Делаем все монтирования приватными в этом namespace, чтобы не затронуть хост
 "$BB" mount --make-rprivate /
@@ -47,7 +110,7 @@ log "Сборка корневого дерева нового rootfs из $ROOT
 for item in "$ROOTFS_DIR"/*; do
     base="$(basename "$item")"
     case "$base" in
-        proc|sys|dev|data|data_mirror|mnt|storage|vendor|odm|vendor_dlkm|system_dlkm|apex|bootstrap-apex|linkerconfig|metadata|cache|postinstall|tmp)
+        proc|sys|dev|data|data_mirror|mnt|storage|vendor|odm|vendor_dlkm|system_dlkm|apex|bootstrap-apex|linkerconfig|metadata|cache|postinstall|tmp|my_*|mi_ext|vgc|oem|cust)
             continue
             ;;
     esac
@@ -91,12 +154,17 @@ for hdir in /vendor /odm /vendor_dlkm /system_dlkm /bootstrap-apex /linkerconfig
     fi
 done
 
-# Проброс Oplus-разделов (/my_product, /my_stock и др.) ТОЛЬКО В READ-ONLY:
-# в ColorOS 17 симлинки из /odm/etc и /vendor/etc (например media_profiles_V1_0.xml, конфиги камеры и аудио)
-# ведут именно в /my_product и /my_stock; без них libmedia.so падает в MediaProfiles.cpp!
+# Проброс OEM-разделов (/my_* для Oplus, /mi_ext для Xiaomi, /vgc для vivo, /oem, /cust) ТОЛЬКО В READ-ONLY:
+# симлинки из /odm/etc и /vendor/etc (например media_profiles_V1_0.xml, конфиги камеры и аудио)
+# часто ведут в OEM-разделы; без них libmedia.so падает в MediaProfiles.cpp!
 MY_BOUND=0
-for mdir in /my_product /my_stock /my_region /my_heytap /my_carrier /my_company /my_engineering /my_preload /my_bigball /my_manifest; do
+for mdir in \
+    /my_product /my_stock /my_region /my_heytap /my_carrier /my_company /my_engineering /my_preload /my_bigball /my_manifest \
+    /mi_ext /vgc /oem /cust; do
     if [ -d "$mdir" ]; then
+        if [ -L "$NEWROOT$mdir" ]; then
+            rm -f "$NEWROOT$mdir"
+        fi
         mkdir -p "$NEWROOT$mdir"
         if "$BB" mount --bind "$mdir" "$NEWROOT$mdir" 2>/dev/null; then
             "$BB" mount -o remount,ro,bind "$NEWROOT$mdir" 2>/dev/null || true
@@ -104,7 +172,7 @@ for mdir in /my_product /my_stock /my_region /my_heytap /my_carrier /my_company 
         fi
     fi
 done
-log "Подключено разделов Oplus (/my_*, read-only): $MY_BOUND."
+log "Подключено OEM-разделов (read-only): $MY_BOUND."
 
 # Настройка /apex: свежий tmpfs + собственные APEX-модули GSI (ART/Runtime/Framework) + добор с хоста
 log "Настройка /apex: подключение извлечённых APEX-модулей GSI..."
@@ -195,7 +263,7 @@ for a in /apex/*; do
     [ -d "$a" ] || continue
     base="$(basename "$a")"
     case "$base" in
-        *oplus*|*oppo*|*realme*|*heytap*)
+        *oplus*|*oppo*|*realme*|*heytap*|*xiaomi*|*miui*|*vivo*|*iqoo*|*nothing*|*meizu*|*motorola*)
             continue
             ;;
     esac
@@ -457,8 +525,14 @@ mkdir -p "$NEWROOT/data/local/tmp/gsi_bin"
 rm -f "$NEWROOT/data/local/tmp/gsi_bin/busybox" "$NEWROOT/data/local/tmp/gsi_bin/resetprop"
 cp -f "$BB" "$NEWROOT/data/local/tmp/gsi_bin/busybox"
 chmod 755 "$NEWROOT/data/local/tmp/gsi_bin/busybox"
-for rp_cand in /data/adb/ksu/bin/resetprop /data/adb/magisk/resetprop /data/adb/ap/bin/resetprop; do
-    if [ -x "$rp_cand" ]; then
+for rp_cand in \
+    /data/adb/ksu/bin/resetprop \
+    /data/adb/magisk/resetprop \
+    /data/adb/ap/bin/resetprop \
+    /debug_ramdisk/resetprop \
+    /sbin/resetprop \
+    "$(command -v resetprop 2>/dev/null || true)"; do
+    if [ -n "$rp_cand" ] && [ -x "$rp_cand" ]; then
         cp -f "$rp_cand" "$NEWROOT/data/local/tmp/gsi_bin/resetprop"
         chmod 755 "$NEWROOT/data/local/tmp/gsi_bin/resetprop"
         break
@@ -589,16 +663,35 @@ echo "$BRIDGE_PID" > /data/local/tmp/gsi_bridge.pid
 sleep 1
 
 # Перекрываем системный binder и hwbinder нашим приватным binderfs.
-# ВАЖНО: /dev/binderfs/vndbinder ОСТАВЛЯЕМ ХОСТОВЫМ, т.к. на RMX5101 там работают исключительно
-# аппаратные vendor HAL Qualcomm (display.qservice, PeripheralManager, INwMgr, GNSS) без опасных сервисов!
+# ВАЖНО: /dev/binderfs/vndbinder ОСТАВЛЯЕМ ХОСТОВЫМ, т.к. там работают исключительно
+# аппаратные vendor HAL без опасных сервисов! Fail-closed: каждый существующий узел binder обязан быть перекрыт.
+BINDER_MOUNTED=0
+BINDER_FAILED=0
 for bdev in binder hwbinder; do
     if [ -e "$BINDER_PRIV/$bdev" ] && [ -e "/dev/binderfs/$bdev" ]; then
-        "$BB" mount --bind "$BINDER_PRIV/$bdev" "/dev/binderfs/$bdev"
+        if "$BB" mount --bind "$BINDER_PRIV/$bdev" "/dev/binderfs/$bdev" 2>/dev/null; then
+            if [ "$bdev" = "binder" ]; then
+                BINDER_MOUNTED=1
+            fi
+        elif [ "$bdev" = "binder" ]; then
+            BINDER_FAILED=1
+        fi
     fi
     if [ -e "$BINDER_PRIV/$bdev" ] && [ -e "/dev/$bdev" ] && [ ! -L "/dev/$bdev" ]; then
-        "$BB" mount --bind "$BINDER_PRIV/$bdev" "/dev/$bdev" 2>/dev/null || true
+        if "$BB" mount --bind "$BINDER_PRIV/$bdev" "/dev/$bdev" 2>/dev/null; then
+            if [ "$bdev" = "binder" ]; then
+                BINDER_MOUNTED=1
+            fi
+        elif [ "$bdev" = "binder" ]; then
+            BINDER_FAILED=1
+        fi
     fi
 done
+if [ "$BINDER_MOUNTED" -ne 1 ] || [ "$BINDER_FAILED" -ne 0 ]; then
+    log "ФАТАЛЬНО [БЕЗОПАСНОСТЬ]: не удалось надёжно перекрыть все узлы /dev/binderfs/binder и /dev/binder приватным binderfs! Отмена запуска."
+    kill -9 "$BRIDGE_PID" 2>/dev/null || true
+    exit 1
+fi
 
 # Запускаем собственные менеджеры сервисов гостя на приватном binder/hwbinder
 /system/bin/servicemanager > /data/local/tmp/gsi_sm.log 2>&1 &
@@ -648,10 +741,12 @@ mkdir -p /storage/emulated/0 /storage/self
 "$BB" mount --bind /data/media/0 /storage/emulated/0 2>/dev/null || true
 ln -sf /storage/emulated/0 /storage/self/primary 2>/dev/null || true
 
-# Канал возврата для гостевого приложения Back to ColorOS (без root внутри гостя!)
+# Канал возврата для гостевого приложения возврата в хостовую ОС (без root внутри гостя!)
 rm -rf /data/local/tmp/gsi_return
 mkdir -p /data/local/tmp/gsi_return
 chmod 777 /data/local/tmp/gsi_return 2>/dev/null || true
+printf '%s\n%s\n' "$HOST_OS_NAME" "$HOST_DEV_SUBTITLE" > /data/local/tmp/gsi_return/host_info.txt
+chmod 644 /data/local/tmp/gsi_return/host_info.txt 2>/dev/null || true
 
 "$BB" mount -t tmpfs tmpfs /mnt 2>/dev/null || true
 mkdir -p /mnt/user/0/emulated /mnt/installer /mnt/androidwritable
@@ -809,8 +904,14 @@ MP_VALID=""
 for mp_cand in \
     "$MP_PROP" \
     /odm/etc/media_profiles_V1_0.xml \
+    /odm/etc/media_profiles.xml \
     /vendor/etc/media_profiles_V1_0.xml \
+    /vendor/etc/media_profiles_vendor.xml \
     /my_product/etc/media_profiles_V1_0.xml \
+    /mi_ext/etc/media_profiles_V1_0.xml \
+    /vgc/etc/media_profiles_V1_0.xml \
+    /oem/etc/media_profiles_V1_0.xml \
+    /cust/etc/media_profiles_V1_0.xml \
     /vendor/etc/media_profiles.xml \
     /system/etc/media_profiles.xml; do
     if [ -n "$mp_cand" ] && [ -r "$mp_cand" ] && head -c 16 "$mp_cand" >/dev/null 2>&1; then

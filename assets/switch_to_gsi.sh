@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Этап 3 (оркестратор переключения): запуск GSI на realme 15 Pro 5G (ColorOS 17)
+# Этап 3 (оркестратор переключения): запуск GSI на ARM64 Android-устройствах
 # КРИТИЧНО: перед остановкой хостового zygote скрипт выходит из cgroup приложения
 # в корневой cgroup ядра, чтобы Android init не убил его вместе с zygote!
 
@@ -17,14 +17,44 @@ CONTAINER_PID_FILE="$STAGE_DIR/host_container.pid"
 ACTIVATOR_PID_FILE="$STAGE_DIR/ui_activator.pid"
 BOOT_LOGCAT_FILE="/data/local/tmp/gsi_boot_logcat.log"
 
-# Поиск resetprop (KernelSU / Magisk) для безопасного изменения системных свойств в памяти
+# Поиск resetprop (через preflight_guard.sh с резервным перебором путей)
 RP=""
-for cand in /data/adb/ksu/bin/resetprop /data/adb/magisk/resetprop /data/adb/ap/bin/resetprop "$(command -v resetprop 2>/dev/null || true)"; do
-    if [ -n "$cand" ] && [ -x "$cand" ]; then
-        RP="$cand"
-        break
+if command -v find_resetprop >/dev/null 2>&1; then
+    RP="$(find_resetprop 2>/dev/null || true)"
+fi
+if [ -z "$RP" ]; then
+    for cand in \
+        /data/adb/ksu/bin/resetprop \
+        /data/adb/magisk/resetprop \
+        /data/adb/ap/bin/resetprop \
+        /debug_ramdisk/resetprop \
+        /sbin/resetprop \
+        "$(command -v resetprop 2>/dev/null || true)"; do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then
+            RP="$cand"
+            break
+        fi
+    done
+fi
+
+# Поиск каталога управления подсветкой экрана (panel0-backlight, backlight/*, leds/lcd-backlight)
+find_backlight_dir() {
+    if [ -w /sys/class/backlight/panel0-backlight/brightness ]; then
+        echo "/sys/class/backlight/panel0-backlight"
+        return 0
     fi
-done
+    for bl_br in /sys/class/backlight/*/brightness; do
+        if [ -w "$bl_br" ]; then
+            dirname "$bl_br"
+            return 0
+        fi
+    done
+    if [ -w /sys/class/leds/lcd-backlight/brightness ]; then
+        echo "/sys/class/leds/lcd-backlight"
+        return 0
+    fi
+    return 1
+}
 
 set_mem_prop() {
     if [ -n "$RP" ]; then
@@ -62,10 +92,16 @@ trap '' HUP TERM
 # Сразу переносим себя в корневые cgroup
 escape_app_cgroup "$$"
 
-sw_log "=== Этап 3: Переключение ColorOS 17 -> userspace-контейнер GSI (PID=$$) ==="
+HOST_OS_NAME="$(detect_host_os)"
+HOST_DEV_LABEL="$(detect_device_label)"
+sw_log "=== Этап 3: Переключение ${HOST_OS_NAME} (${HOST_DEV_LABEL}) -> userspace-контейнер GSI (PID=$$) ==="
 
 # 1. Обязательные проверки безопасности (включая жёсткий запрет при активном PIN/пароле)
 run_full_preflight
+
+# Сохраняем информацию о хостовой ОС для guest_inner.sh и приложения возврата
+printf '%s\n%s\n' "$HOST_OS_NAME" "$HOST_DEV_LABEL" > "$STAGE_DIR/host_info.txt"
+chmod 644 "$STAGE_DIR/host_info.txt" 2>/dev/null || true
 
 # Проверка, что контейнер подготовлен на Этапе 2
 if [ ! -f "$FLAGS_DIR/prepared" ] || [ ! -x "$ROOTFS_DIR/system/bin/app_process64" ]; then
@@ -195,7 +231,16 @@ for svc in zygote zygote64 zygote_next surfaceflinger wificond media.codec media
     fi
 done
 
-for ui_proc in com.android.systemui com.android.launcher com.oplus.launcher; do
+for ui_proc in \
+    com.android.systemui \
+    com.android.launcher \
+    com.oplus.launcher \
+    com.miui.home \
+    com.bbk.launcher2 \
+    com.android.launcher3 \
+    com.google.android.apps.nexuslauncher \
+    com.nothing.launcher \
+    com.motorola.launcher3; do
     pids="$(pidof "$ui_proc" 2>/dev/null || true)"
     if [ -n "$pids" ]; then
         sw_log "  завершение UI-процесса хоста: $ui_proc ($pids)"
@@ -292,10 +337,27 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                 echo "$(date '+%F %T') [activator] Готово к активации UI (PID=$SS_PID, ss_ticks=$ss_seen_ticks)! Выравниваем права и снимаем bootanimation..." >> "$ACT_LOG"
                 "$BB" nsenter -t "$SS_PID" -m /system/bin/sh /data/local/tmp/gsi_bin/fix_app_dirs.sh 2>/dev/null || true
 
-                # Гарантируем включённую подсветку панели realme/Qualcomm
-                if [ -w /sys/class/backlight/panel0-backlight/brightness ]; then
-                    cur_bl="$(cat /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || echo 0)"
-                    [ "${cur_bl:-0}" -lt 500 ] 2>/dev/null && echo 2048 > /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || true
+                # Гарантируем включённую подсветку панели (~50% от max_brightness, резерв 2048)
+                BL_DIR="$(find_backlight_dir || true)"
+                if [ -n "$BL_DIR" ] && [ -w "$BL_DIR/brightness" ]; then
+                    max_bl="$(cat "$BL_DIR/max_brightness" 2>/dev/null | tr -d '\r\n' || true)"
+                    case "$max_bl" in
+                        ''|*[!0-9]*) max_bl=0 ;;
+                    esac
+                    if [ "$max_bl" -ge 16 ]; then
+                        target_bl="$((max_bl / 2))"
+                        low_bl="$((max_bl / 8))"
+                    else
+                        target_bl=2048
+                        low_bl=500
+                    fi
+                    cur_bl="$(cat "$BL_DIR/brightness" 2>/dev/null | tr -d '\r\n' || echo 0)"
+                    case "$cur_bl" in
+                        ''|*[!0-9]*) cur_bl=0 ;;
+                    esac
+                    if [ "$cur_bl" -lt "$low_bl" ]; then
+                        echo "$target_bl" > "$BL_DIR/brightness" 2>/dev/null || true
+                    fi
                 fi
 
                 setprop service.bootanim.exit 1 2>/dev/null || true
@@ -330,7 +392,11 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                 sleep 10
                 {
                     echo "=== $(date '+%F %T') HOME DIAGNOSTICS ==="
-                    echo "Backlight: $(cat /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || echo N/A) / $(cat /sys/class/backlight/panel0-backlight/max_brightness 2>/dev/null || echo N/A)"
+                    if [ -n "${BL_DIR:-}" ] && [ -d "$BL_DIR" ]; then
+                        echo "Backlight ($BL_DIR): $(cat "$BL_DIR/brightness" 2>/dev/null || echo N/A) / $(cat "$BL_DIR/max_brightness" 2>/dev/null || echo N/A)"
+                    else
+                        echo "Backlight: N/A"
+                    fi
                     echo "--- Key processes ---"
                     ps -A 2>/dev/null | grep -E 'zygote|system_server|surfaceflinger|systemui|launcher|trebuchet|nexuslauncher|miui\.home|bbk\.launcher|flyme\.launcher|nothing|settings|installd|binder_bridge' || true
                     echo "--- Focused windows ---"

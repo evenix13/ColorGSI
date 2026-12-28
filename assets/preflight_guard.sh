@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Общий модуль проверок безопасности (Pre-flight Guardrails) для realme 15 Pro 5G (ColorOS 17)
+# Общий модуль проверок безопасности (Pre-flight Guardrails) для ARM64 Android устройств
 # Используется всеми скриптами подготовки и запуска GSI, а также UI-индикаторами приложения.
 
 STAGE_DIR="/data/local/tmp/gsi_stage"
@@ -13,12 +13,15 @@ MIN_FREE_KB=20971520   # Минимум 20 ГБ свободного места 
 MIN_BATT_PCT=30        # Минимальный заряд батареи 30%
 MAX_BATT_TEMP=420      # Максимальная температура батареи 42.0 C (в десятых долях градуса)
 
-# Поиск доступного бинарника busybox (KernelSU / Magisk / system)
+# Поиск доступного бинарника busybox (KernelSU / Magisk / APatch / debug_ramdisk / system)
 find_busybox() {
     for candidate in \
         /data/adb/ksu/bin/busybox \
         /data/adb/magisk/busybox \
         /data/adb/ap/bin/busybox \
+        /debug_ramdisk/.magisk/busybox \
+        /debug_ramdisk/busybox \
+        /sbin/busybox \
         /system/bin/busybox \
         /system/xbin/busybox \
         "$(command -v busybox 2>/dev/null || true)"; do
@@ -28,6 +31,154 @@ find_busybox() {
         fi
     done
     return 1
+}
+
+# Поиск доступного бинарника resetprop (KernelSU / Magisk / APatch / debug_ramdisk)
+find_resetprop() {
+    for candidate in \
+        /data/adb/ksu/bin/resetprop \
+        /data/adb/magisk/resetprop \
+        /data/adb/ap/bin/resetprop \
+        /debug_ramdisk/resetprop \
+        /sbin/resetprop \
+        "$(command -v resetprop 2>/dev/null || true)"; do
+        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Определение названия хостовой ОС (ColorOS / OxygenOS / HyperOS / MIUI / OriginOS / Nothing OS / Pixel / HelloUI / Android)
+detect_host_os() {
+    rel="$(getprop ro.build.version.release 2>/dev/null | tr -d '\r\n' || true)"
+    oplus="$(getprop ro.build.version.oplusrom 2>/dev/null | tr -d '\r\n' || true)"
+    mios="$(getprop ro.mi.os.version.name 2>/dev/null | tr -d '\r\n' || true)"
+    miui="$(getprop ro.miui.ui.version.name 2>/dev/null | tr -d '\r\n' || true)"
+    vivo="$(getprop ro.vivo.os.build.display.id 2>/dev/null | tr -d '\r\n' || true)"
+    mfr="$(getprop ro.product.manufacturer 2>/dev/null | tr -d '\r\n' | tr 'A-Z' 'a-z' || true)"
+    brand="$(getprop ro.product.brand 2>/dev/null | tr -d '\r\n' | tr 'A-Z' 'a-z' || true)"
+    model="$(getprop ro.product.model 2>/dev/null | tr -d '\r\n' || true)"
+
+    os_name="Android"
+    if [ "$brand" = "oneplus" ] || [ "$mfr" = "oneplus" ]; then
+        os_name="OxygenOS"
+    elif [ -n "$oplus" ] || [ "$brand" = "realme" ] || [ "$mfr" = "realme" ] || [ "$brand" = "oppo" ] || [ "$mfr" = "oppo" ] || [ "$model" = "RMX5101" ]; then
+        os_name="ColorOS"
+    elif [ -n "$mios" ]; then
+        os_name="HyperOS"
+    elif [ -n "$miui" ] || [ "$brand" = "xiaomi" ] || [ "$brand" = "redmi" ] || [ "$brand" = "poco" ] || [ "$mfr" = "xiaomi" ]; then
+        case "$miui" in
+            V816*|OS*) os_name="HyperOS" ;;
+            *) os_name="MIUI" ;;
+        esac
+    elif [ -n "$vivo" ] || [ "$brand" = "vivo" ] || [ "$brand" = "iqoo" ] || [ "$mfr" = "vivo" ]; then
+        os_name="OriginOS"
+    elif [ "$brand" = "nothing" ] || [ "$mfr" = "nothing" ]; then
+        os_name="Nothing OS"
+    elif [ "$brand" = "google" ] || [ "$mfr" = "google" ]; then
+        os_name="Pixel Android"
+    elif [ "$brand" = "motorola" ] || [ "$mfr" = "motorola" ]; then
+        os_name="HelloUI"
+    fi
+
+    if [ -n "$rel" ]; then
+        echo "${os_name} ${rel}"
+    else
+        echo "${os_name}"
+    fi
+}
+
+# Определение краткой метки устройства (<model> · <codename> [· <soc>], без дублей)
+detect_device_label() {
+    model="$(getprop ro.product.model 2>/dev/null | tr -d '\r\n' || true)"
+    dev="$(getprop ro.product.device 2>/dev/null | tr -d '\r\n' || true)"
+    soc="$(getprop ro.board.platform 2>/dev/null | tr -d '\r\n' || true)"
+    [ -n "$soc" ] || soc="$(getprop ro.hardware 2>/dev/null | tr -d '\r\n' || true)"
+
+    if [ -n "$model" ] && [ -n "$dev" ] && [ "$model" != "$dev" ]; then
+        label="${model} · ${dev}"
+    elif [ -n "$model" ]; then
+        label="$model"
+    elif [ -n "$dev" ]; then
+        label="$dev"
+    else
+        label="ARM64"
+    fi
+
+    if [ -n "$soc" ] && [ "${#soc}" -le 16 ] && [ "$soc" != "$model" ] && [ "$soc" != "$dev" ]; then
+        label="${label} · ${soc}"
+    fi
+    echo "$label"
+}
+
+# Форматирование температуры из десятых долей °C с корректным знаком (в т.ч. -9..-1 -> -0.9..-0.1)
+format_temp_tenths() {
+    _t="$1"
+    _sign=""
+    if [ "$_t" -lt 0 ]; then
+        _sign="-"
+        _abs="$(( -_t ))"
+    else
+        _abs="$_t"
+    fi
+    echo "${_sign}$((_abs / 10)).$((_abs % 10))"
+}
+
+# Универсальное чтение заряда и температуры батареи (sysfs + type=Battery + dumpsys fallback)
+# Устанавливает глобальные BATT_PCT (%) и BATT_TEMP (десятые доли °C, нормализуя миллиградусы).
+BATT_PCT=""
+BATT_TEMP=""
+read_battery_info() {
+    BATT_PCT=""
+    BATT_TEMP=""
+
+    for bdir in \
+        /sys/class/power_supply/battery \
+        /sys/class/power_supply/bms \
+        /sys/class/power_supply/BAT0 \
+        /sys/class/power_supply/Battery \
+        /sys/class/power_supply/max170xx_battery; do
+        [ -d "$bdir" ] || continue
+        if [ -z "$BATT_PCT" ] && [ -r "$bdir/capacity" ]; then
+            BATT_PCT="$(cat "$bdir/capacity" 2>/dev/null | tr -d ' \t\r\n' || true)"
+        fi
+        if [ -z "$BATT_TEMP" ] && [ -r "$bdir/temp" ]; then
+            BATT_TEMP="$(cat "$bdir/temp" 2>/dev/null | tr -d ' \t\r\n' || true)"
+        fi
+        [ -n "$BATT_PCT" ] && [ -n "$BATT_TEMP" ] && break
+    done
+
+    if [ -z "$BATT_PCT" ] || [ -z "$BATT_TEMP" ]; then
+        for bdir in /sys/class/power_supply/*; do
+            [ -d "$bdir" ] && [ -r "$bdir/type" ] || continue
+            btype="$(cat "$bdir/type" 2>/dev/null | tr -d ' \t\r\n' || true)"
+            [ "$btype" = "Battery" ] || continue
+            if [ -z "$BATT_PCT" ] && [ -r "$bdir/capacity" ]; then
+                BATT_PCT="$(cat "$bdir/capacity" 2>/dev/null | tr -d ' \t\r\n' || true)"
+            fi
+            if [ -z "$BATT_TEMP" ] && [ -r "$bdir/temp" ]; then
+                BATT_TEMP="$(cat "$bdir/temp" 2>/dev/null | tr -d ' \t\r\n' || true)"
+            fi
+            [ -n "$BATT_PCT" ] && [ -n "$BATT_TEMP" ] && break
+        done
+    fi
+
+    if [ -z "$BATT_PCT" ] || [ -z "$BATT_TEMP" ]; then
+        batt_dump="$(dumpsys battery 2>/dev/null || true)"
+        [ -z "$BATT_PCT" ] && BATT_PCT="$(echo "$batt_dump" | awk '/^[[:space:]]*level:/ {print $2; exit}' | tr -d ' \t\r\n')"
+        [ -z "$BATT_TEMP" ] && BATT_TEMP="$(echo "$batt_dump" | awk '/^[[:space:]]*temperature:/ {print $2; exit}' | tr -d ' \t\r\n')"
+    fi
+
+    case "$BATT_TEMP" in
+        ''|-|*[!0-9-]*|?*-*) ;;
+        *)
+            if [ "$BATT_TEMP" -gt 1000 ] || [ "$BATT_TEMP" -lt -1000 ]; then
+                BATT_TEMP="$((BATT_TEMP / 100))"
+            fi
+            ;;
+    esac
 }
 
 # Вывод сообщения в stdout и общий лог
@@ -196,23 +347,10 @@ check_resources() {
         return 1
     fi
 
-    # Заряд и температура батареи из sysfs (или dumpsys battery в качестве резерва)
-    batt_pct=""
-    batt_temp=""
-    for bdir in /sys/class/power_supply/battery /sys/class/power_supply/bms; do
-        if [ -r "$bdir/capacity" ] && [ -z "$batt_pct" ]; then
-            batt_pct="$(cat "$bdir/capacity" 2>/dev/null | tr -d '\r\n' || true)"
-        fi
-        if [ -r "$bdir/temp" ] && [ -z "$batt_temp" ]; then
-            batt_temp="$(cat "$bdir/temp" 2>/dev/null | tr -d '\r\n' || true)"
-        fi
-    done
-
-    if [ -z "$batt_pct" ] || [ -z "$batt_temp" ]; then
-        batt_dump="$(dumpsys battery 2>/dev/null || true)"
-        [ -z "$batt_pct" ] && batt_pct="$(echo "$batt_dump" | awk '/level:/ {print $2; exit}' | tr -d '\r\n')"
-        [ -z "$batt_temp" ] && batt_temp="$(echo "$batt_dump" | awk '/temperature:/ {print $2; exit}' | tr -d '\r\n')"
-    fi
+    # Заряд и температура батареи (универсальный sysfs + dumpsys fallback)
+    read_battery_info
+    batt_pct="$BATT_PCT"
+    batt_temp="$BATT_TEMP"
 
     case "$batt_pct" in
         ''|*[!0-9]*)
@@ -221,26 +359,23 @@ check_resources() {
             ;;
     esac
     case "$batt_temp" in
-        ''|*[!0-9-]*)
+        ''|-|*[!0-9-]*|?*-*)
             pf_log "ОШИБКА: не удалось прочитать температуру батареи."
             return 1
             ;;
     esac
 
+    temp_fmt="$(format_temp_tenths "$batt_temp")"
     if [ "$batt_pct" -lt "$MIN_BATT_PCT" ]; then
         pf_log "ОШИБКА: низкий заряд батареи (${batt_pct}%, требуется не ниже ${MIN_BATT_PCT}%)."
         return 1
     fi
     if [ "$batt_temp" -ge "$MAX_BATT_TEMP" ]; then
-        temp_whole="$((batt_temp / 10))"
-        temp_frac="$((batt_temp % 10))"
-        pf_log "ОШИБКА: высокая температура батареи (${temp_whole}.${temp_frac} C, лимит < 42.0 C)."
+        pf_log "ОШИБКА: высокая температура батареи (${temp_fmt} C, лимит < 42.0 C)."
         return 1
     fi
 
-    temp_whole="$((batt_temp / 10))"
-    temp_frac="$((batt_temp % 10))"
-    pf_log "OK: /data свободно ${free_gb} ГБ, батарея ${batt_pct}%, температура ${temp_whole}.${temp_frac} C."
+    pf_log "OK: /data свободно ${free_gb} ГБ, батарея ${batt_pct}%, температура ${temp_fmt} C."
     return 0
 }
 
@@ -296,23 +431,21 @@ print_ui_status() {
     fi
 
     # 5. Батарея (>= 30%, < 42 C)
-    batt_pct="$(cat /sys/class/power_supply/battery/capacity 2>/dev/null | tr -d '\r\n' || true)"
-    batt_temp="$(cat /sys/class/power_supply/battery/temp 2>/dev/null | tr -d '\r\n' || true)"
-    if [ -z "$batt_pct" ]; then
-        batt_pct="$(dumpsys battery 2>/dev/null | awk '/level:/ {print $2; exit}' | tr -d '\r\n')"
-    fi
-    if [ -z "$batt_temp" ]; then
-        batt_temp="$(dumpsys battery 2>/dev/null | awk '/temperature:/ {print $2; exit}' | tr -d '\r\n')"
-    fi
+    read_battery_info
+    batt_pct="$BATT_PCT"
+    batt_temp="$BATT_TEMP"
     case "$batt_pct" in ''|*[!0-9]*) batt_pct=0 ;; esac
-    case "$batt_temp" in ''|*[!0-9-]*) batt_temp=999 ;; esac
-    tw="$((batt_temp / 10))"
-    tf="$((batt_temp % 10))"
+    case "$batt_temp" in ''|-|*[!0-9-]*|?*-*) batt_temp=999 ;; esac
+    temp_fmt="$(format_temp_tenths "$batt_temp")"
     if [ "$batt_pct" -ge "$MIN_BATT_PCT" ] && [ "$batt_temp" -lt "$MAX_BATT_TEMP" ]; then
-        echo "BATTERY=OK|${batt_pct}%, ${tw}.${tf}°C"
+        echo "BATTERY=OK|${batt_pct}%, ${temp_fmt}°C"
     else
-        echo "BATTERY=FAIL|${batt_pct}%, ${tw}.${tf}°C"
+        echo "BATTERY=FAIL|${batt_pct}%, ${temp_fmt}°C"
     fi
+
+    # 6. Определённая хостовая ОС и модель/SoC устройства
+    echo "HOST_OS=OK|$(detect_host_os)"
+    echo "DEVICE_INFO=OK|$(detect_device_label)"
 }
 
 # Полная обязательная проверка перед переключением в GSI

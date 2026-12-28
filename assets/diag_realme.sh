@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Этап 1. Скрипт диагностики ColorOS 17 на realme 15 Pro 5G (RMX5101)
+# Этап 1. Универсальный скрипт диагностики ARM64 Android-устройства перед запуском GSI
 # Собирает состояние системы в /data/local/tmp/realme_diag.log и выполняет
 # безопасный dry-run тест unshare + mount --bind + pivot_root без затрагивания UI.
 
@@ -15,12 +15,86 @@ if [ -r "$SCRIPT_DIR/preflight_guard.sh" ]; then
 fi
 
 # Поиск busybox для безопасного dry-run теста
-BB="$(command -v busybox 2>/dev/null || true)"
-if [ -z "$BB" ] && [ -x /data/adb/ksu/bin/busybox ]; then
-    BB="/data/adb/ksu/bin/busybox"
+BB=""
+if command -v find_busybox >/dev/null 2>&1; then
+    BB="$(find_busybox 2>/dev/null || true)"
+fi
+if [ -z "$BB" ]; then
+    for c in \
+        /data/adb/ksu/bin/busybox \
+        /data/adb/magisk/busybox \
+        /data/adb/ap/bin/busybox \
+        /debug_ramdisk/.magisk/busybox \
+        /debug_ramdisk/busybox \
+        /sbin/busybox \
+        /system/bin/busybox \
+        /system/xbin/busybox \
+        "$(command -v busybox 2>/dev/null || true)"; do
+        if [ -n "$c" ] && [ -x "$c" ]; then
+            BB="$c"
+            break
+        fi
+    done
 fi
 
-echo "=== Этап 1: Диагностика ColorOS 17 (realme 15 Pro 5G) ==="
+# Сбор базовых характеристик устройства, OEM-разделов, binderfs и подсветки
+DEV_MFR="$(getprop ro.product.manufacturer 2>/dev/null | tr -d '\r\n' || echo '?')"
+DEV_MODEL="$(getprop ro.product.model 2>/dev/null | tr -d '\r\n' || echo '?')"
+DEV_CODE="$(getprop ro.product.device 2>/dev/null | tr -d '\r\n' || echo '?')"
+DEV_SOC_PLAT="$(getprop ro.board.platform 2>/dev/null | tr -d '\r\n' || true)"
+DEV_SOC_HW="$(getprop ro.hardware 2>/dev/null | tr -d '\r\n' || true)"
+DEV_SOC="${DEV_SOC_PLAT:-${DEV_SOC_HW:-?}}"
+ANDROID_REL="$(getprop ro.build.version.release 2>/dev/null | tr -d '\r\n' || echo '?')"
+ANDROID_SDK="$(getprop ro.build.version.sdk 2>/dev/null | tr -d '\r\n' || echo '?')"
+KERNEL_VER="$(uname -r 2>/dev/null || echo '?')"
+if command -v detect_host_os >/dev/null 2>&1; then
+    HOST_OS="$(detect_host_os)"
+else
+    HOST_OS="Android ${ANDROID_REL}"
+fi
+
+OEM_PARTS=""
+for pdir in /my_product /my_stock /my_region /my_heytap /my_carrier /my_company /my_engineering /my_preload /my_bigball /my_manifest /mi_ext /vgc /oem /cust; do
+    if [ -d "$pdir" ]; then
+        OEM_PARTS="${OEM_PARTS:+$OEM_PARTS }$pdir"
+    fi
+done
+[ -n "$OEM_PARTS" ] || OEM_PARTS="(нет)"
+
+BINDERFS_STATUS="нет"
+if grep -qw binder /proc/filesystems 2>/dev/null; then
+    if [ -e /dev/binderfs/binder ]; then
+        BINDERFS_STATUS="поддерживается (/dev/binderfs/binder активен)"
+    elif [ -e /dev/binder ]; then
+        BINDERFS_STATUS="поддерживается (legacy /dev/binder)"
+    else
+        BINDERFS_STATUS="в /proc/filesystems, но узел не найден"
+    fi
+elif [ -e /dev/binder ]; then
+    BINDERFS_STATUS="только /dev/binder (без binderfs)"
+fi
+
+BL_PATH="(не найден)"
+if [ -r /sys/class/backlight/panel0-backlight/brightness ]; then
+    BL_PATH="/sys/class/backlight/panel0-backlight"
+else
+    for bl_cand in /sys/class/backlight/*/brightness; do
+        if [ -r "$bl_cand" ]; then
+            BL_PATH="$(dirname "$bl_cand")"
+            break
+        fi
+    done
+    if [ "$BL_PATH" = "(не найден)" ] && [ -r /sys/class/leds/lcd-backlight/brightness ]; then
+        BL_PATH="/sys/class/leds/lcd-backlight"
+    fi
+fi
+
+echo "=== Этап 1: Диагностика устройства (${HOST_OS}) ==="
+echo "Устройство: ${DEV_MFR} ${DEV_MODEL} (codename=${DEV_CODE}, SoC=${DEV_SOC})"
+echo "Система: ${HOST_OS} · Android ${ANDROID_REL} (SDK ${ANDROID_SDK}) · Kernel ${KERNEL_VER}"
+echo "OEM-разделы: ${OEM_PARTS}"
+echo "BinderFS: ${BINDERFS_STATUS}"
+echo "Подсветка (sysfs): ${BL_PATH}"
 echo "Сохранение отчёта в: $DIAG_LOG"
 
 # Сбор системных данных в диагностический файл
@@ -28,13 +102,30 @@ echo "Сохранение отчёта в: $DIAG_LOG"
     echo "=== TIMESTAMP ==="
     date '+%F %T %Z' 2>/dev/null || true
 
+    echo "=== DEVICE & HOST OS SUMMARY ==="
+    echo "manufacturer=${DEV_MFR}"
+    echo "model=${DEV_MODEL}"
+    echo "device=${DEV_CODE}"
+    echo "soc_platform=${DEV_SOC_PLAT:-?}"
+    echo "soc_hardware=${DEV_SOC_HW:-?}"
+    echo "android_release=${ANDROID_REL}"
+    echo "android_sdk=${ANDROID_SDK}"
+    echo "detected_host_os=${HOST_OS}"
+    echo "kernel=${KERNEL_VER}"
+    echo "oem_partitions=${OEM_PARTS}"
+    echo "binderfs_status=${BINDERFS_STATUS}"
+    echo "backlight_sysfs=${BL_PATH}"
+    if [ -d "$BL_PATH" ]; then
+        echo "backlight_brightness=$(cat "$BL_PATH/brightness" 2>/dev/null || echo '?') / $(cat "$BL_PATH/max_brightness" 2>/dev/null || echo '?')"
+    fi
+
     echo "=== KERNEL & SELINUX ==="
     uname -a 2>/dev/null || true
     getenforce 2>/dev/null || echo "getenforce недоступен"
     echo "--- Модули ядра (lsmod) ---"
     lsmod 2>/dev/null || true
-    echo "--- Модули защиты Oplus ---"
-    lsmod 2>/dev/null | grep -iE "oplus_secure|guard|protect|dfr" || echo "(совпадений нет)"
+    echo "--- Защитные модули ядра (OEM/guard/selinux) ---"
+    lsmod 2>/dev/null | grep -iE "oplus_secure|guard|protect|dfr|sec" || echo "(совпадений нет)"
 
     echo "=== TOOLS ==="
     echo "uid=$(id -u)"
@@ -49,7 +140,7 @@ echo "Сохранение отчёта в: $DIAG_LOG"
     echo "--- Активные сервисы init (init.svc) ---"
     getprop 2>/dev/null | grep '\[init\.svc\.' | sort || true
     echo "--- Основные свойства системы (getprop) ---"
-    getprop 2>/dev/null | grep -E '\[ro\.(build|product|oplus|vendor\.display|hardware|zygote)' | sort || true
+    getprop 2>/dev/null | grep -E '\[ro\.(build|product|board\.platform|oplus|mi\.os|miui|vivo|vendor\.display|hardware|zygote)' | sort || true
 
     echo "=== MOUNTS & APEX ==="
     mount 2>/dev/null || true
@@ -62,8 +153,14 @@ echo "Сохранение отчёта в: $DIAG_LOG"
 
     echo "=== STORAGE & BATTERY & LOCK ==="
     df -h /data 2>/dev/null || true
-    echo "battery_capacity=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || echo '?')"
-    echo "battery_temp=$(cat /sys/class/power_supply/battery/temp 2>/dev/null || echo '?')"
+    if command -v read_battery_info >/dev/null 2>&1; then
+        read_battery_info
+        echo "battery_capacity=${BATT_PCT:-?}"
+        echo "battery_temp=${BATT_TEMP:-?}"
+    else
+        echo "battery_capacity=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || echo '?')"
+        echo "battery_temp=$(cat /sys/class/power_supply/battery/temp 2>/dev/null || echo '?')"
+    fi
     if command -v locksettings >/dev/null 2>&1; then
         echo "locksettings_disabled=$(locksettings get-disabled --user 0 2>/dev/null || echo '?')"
     fi

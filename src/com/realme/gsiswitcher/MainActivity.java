@@ -9,6 +9,7 @@ import android.content.res.AssetManager;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -73,6 +74,8 @@ public class MainActivity extends Activity {
         "BackToColorOS.apk"
     };
 
+    private TextView txtHostOsBadge;
+    private TextView txtDeviceModel;
     private TextView indRoot;
     private TextView indSelinux;
     private TextView indLock;
@@ -119,6 +122,8 @@ public class MainActivity extends Activity {
 
     private Dialog activePickerDialog = null;
 
+    private volatile String hostOsName = "ColorOS 17";
+    private volatile String hostDeviceLabel = "RMX5101";
     private volatile String selectedImgPath = "";
     private volatile String preparedImagePath = "";
     private volatile boolean stagePrepared = false;
@@ -137,6 +142,8 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
+        txtHostOsBadge = findViewById(R.id.txtHostOsBadge);
+        txtDeviceModel = findViewById(R.id.txtDeviceModel);
         indRoot = findViewById(R.id.indRoot);
         indSelinux = findViewById(R.id.indSelinux);
         indLock = findViewById(R.id.indLock);
@@ -228,7 +235,7 @@ public class MainActivity extends Activity {
         btnDiag.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                runStageScript("diag_realme.sh", "", "Диагностика ColorOS 17");
+                runStageScript("diag_realme.sh", "", "Диагностика " + hostOsName);
             }
         });
 
@@ -276,7 +283,7 @@ public class MainActivity extends Activity {
                     msg.append("ВНИМАНИЕ: выбранный образ отличается от последнего подготовленного. Нажмите «Подготовить», чтобы переключиться на новый образ.\n\n");
                 }
                 msg.append("Контейнер запустится в строгой изоляции (binder_bridge + приватный /data + скрытый /dev/block).\n\n")
-                    .append("Аварийный возврат в ColorOS: удерживайте VolUp + VolDown 3 секунды.\n\n")
+                    .append("Аварийный возврат в ").append(hostOsName).append(": удерживайте VolUp + VolDown 3 секунды.\n\n")
                     .append("Продолжить?");
 
                 newAlertBuilder()
@@ -308,11 +315,72 @@ public class MainActivity extends Activity {
             }
         });
 
+        hostOsName = detectInitialHostOs();
+        hostDeviceLabel = detectInitialDeviceLabel();
+        updateHostInfoHeaderUi();
+
         trimUiConsoleLogIfOversized();
-        appendLog("=== Realme GSI Switcher v2.1 (OneOS UI · RMX5101 / ColorOS 17) ===");
+        appendLog("=== Realme GSI Switcher v2.2.0 (OneOS UI · " + hostDeviceLabel + " / " + hostOsName + ") ===");
         appendLog("Изоляция: binder_bridge + приватный /data + VINTF-защита");
         updatePreparedBadgeUi();
         refreshPreflightIndicators(true);
+    }
+
+    private static String detectInitialHostOs() {
+        String rel = (Build.VERSION.RELEASE != null && !Build.VERSION.RELEASE.trim().isEmpty())
+            ? Build.VERSION.RELEASE.trim()
+            : ("SDK " + Build.VERSION.SDK_INT);
+        String combined = ((Build.MANUFACTURER != null ? Build.MANUFACTURER : "") + " "
+            + (Build.BRAND != null ? Build.BRAND : "") + " "
+            + (Build.MODEL != null ? Build.MODEL : "")).toLowerCase(Locale.US);
+        if (combined.contains("oneplus")) {
+            return "OxygenOS " + rel;
+        }
+        if (combined.contains("realme") || combined.contains("oppo") || combined.contains("rmx")) {
+            return "ColorOS " + rel;
+        }
+        if (combined.contains("xiaomi") || combined.contains("redmi") || combined.contains("poco")) {
+            return "HyperOS " + rel;
+        }
+        if (combined.contains("vivo") || combined.contains("iqoo")) {
+            return "OriginOS " + rel;
+        }
+        if (combined.contains("nothing")) {
+            return "Nothing OS " + rel;
+        }
+        if (combined.contains("google")) {
+            return "Pixel Android " + rel;
+        }
+        if (combined.contains("motorola") || combined.contains("moto")) {
+            return "HelloUI " + rel;
+        }
+        return "Android " + rel;
+    }
+
+    private static String detectInitialDeviceLabel() {
+        if (Build.MODEL != null && !Build.MODEL.trim().isEmpty()) {
+            return Build.MODEL.trim();
+        }
+        if (Build.DEVICE != null && !Build.DEVICE.trim().isEmpty()) {
+            return Build.DEVICE.trim();
+        }
+        return "Android ARM64";
+    }
+
+    private void updateHostInfoHeaderUi() {
+        final String osLabel = hostOsName + " · Isolated";
+        final String devLabel = hostDeviceLabel;
+        uiHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (txtHostOsBadge != null) {
+                    txtHostOsBadge.setText(osLabel);
+                }
+                if (txtDeviceModel != null) {
+                    txtDeviceModel.setText(devLabel);
+                }
+            }
+        });
     }
 
     @Override
@@ -660,7 +728,7 @@ public class MainActivity extends Activity {
         appendLog("[БЕЗОПАСНОСТЬ] Запуск заблокирован: проверьте блокировку экрана и разблокировку User 0 CE!");
         newAlertBuilder()
             .setTitle("Запуск запрещён")
-            .setMessage("Обнаружена активная защита экрана ColorOS (PIN/пароль/ключ/биометрия) или неразблокированный User 0 CE.\n\nОтключите PIN/пароль и биометрию в настройках ColorOS, затем нажмите «↻ Обновить».")
+            .setMessage("Обнаружена активная защита экрана " + hostOsName + " (PIN/пароль/ключ/биометрия) или неразблокированный User 0 CE.\n\nОтключите PIN/пароль и биометрию в настройках " + hostOsName + ", затем нажмите «↻ Обновить».")
             .setPositiveButton("Понятно", null)
             .show();
     }
@@ -736,7 +804,7 @@ public class MainActivity extends Activity {
         newAlertBuilder()
             .setTitle("Сброс данных гостя GSI")
             .setMessage("Будет очищена только изолированная папка гостя (guest_data) и флаг подготовки (prepared).\n\n"
-                + "Скачанные образы GSI (.img) и все данные хостового ColorOS 17 останутся полностью нетронутыми.\n\n"
+                + "Скачанные образы GSI (.img) и все данные хостовой " + hostOsName + " останутся полностью нетронутыми.\n\n"
                 + "После сброса потребуется повторно нажать «Подготовить». Продолжить?")
             .setPositiveButton("Сбросить гостя", new DialogInterface.OnClickListener() {
                 @Override
@@ -1007,7 +1075,7 @@ public class MainActivity extends Activity {
 
                     if (autoPrepare) {
                         if (!lockDisabledOk) {
-                            appendLog("[БЕЗОПАСНОСТЬ] Автоподготовка отменена: активна блокировка экрана ColorOS!");
+                            appendLog("[БЕЗОПАСНОСТЬ] Автоподготовка отменена: активна блокировка экрана " + hostOsName + "!");
                             return;
                         }
                         setProgressUi(true, -1, "Подготовка контейнера (Этап 2)...", false);
@@ -1055,7 +1123,7 @@ public class MainActivity extends Activity {
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(25000);
                 conn.setReadTimeout(60000);
-                conn.setRequestProperty("User-Agent", "curl/8.5.0 RealmeGSISwitcher/2.1");
+                conn.setRequestProperty("User-Agent", "curl/8.5.0 RealmeGSISwitcher/2.2");
 
                 int code = conn.getResponseCode();
                 if (downloadCancelled.get()) {
@@ -1353,6 +1421,13 @@ public class MainActivity extends Activity {
                             updateIndicator(indLock, "Блокировка", st, detail);
                         } else if ("DISK".equals(key)) updateIndicator(indDisk, "Диск", st, detail);
                         else if ("BATTERY".equals(key)) updateIndicator(indBattery, "Батарея", st, detail);
+                        else if ("HOST_OS".equals(key) && "OK".equals(st) && !detail.trim().isEmpty()) {
+                            hostOsName = detail.trim();
+                            updateHostInfoHeaderUi();
+                        } else if ("DEVICE_INFO".equals(key) && "OK".equals(st) && !detail.trim().isEmpty()) {
+                            hostDeviceLabel = detail.trim();
+                            updateHostInfoHeaderUi();
+                        }
                     }
                 }
             }
@@ -1532,11 +1607,19 @@ public class MainActivity extends Activity {
                         appendLog("[ОШИБКА] Не удалось подготовить скрипты (проверьте root-права).");
                         return;
                     }
-                    String detachedCmd = "BB=/data/adb/ksu/bin/busybox; [ -x \"$BB\" ] || BB=busybox; "
-                        + "nohup \"$BB\" setsid /system/bin/sh " + STAGE_SCRIPTS + "/switch_to_gsi.sh "
+                    String detachedCmd = ". " + STAGE_SCRIPTS + "/preflight_guard.sh; "
+                        + "BB=\"$(find_busybox || true)\"; "
+                        + "if [ -z \"$BB\" ]; then "
+                        + "echo '[switch] ОШИБКА: busybox не найден (проверьте KernelSU/Magisk/APatch)!' >&2; exit 1; "
+                        + "fi; "
+                        + "\"$BB\" nohup \"$BB\" setsid /system/bin/sh " + STAGE_SCRIPTS + "/switch_to_gsi.sh "
                         + "</dev/null >>" + LOG_PATH + " 2>&1 &";
                     int rc = runRootCommandRaw(detachedCmd, true);
-                    appendLog("[UI] Команда переключения передана (rc=" + rc + "). Ожидайте запуска GSI...");
+                    if (rc != 0) {
+                        appendLog("[ОШИБКА] Не удалось передать команду переключения (rc=" + rc + ").");
+                    } else {
+                        appendLog("[UI] Команда переключения передана (rc=" + rc + "). Ожидайте запуска GSI...");
+                    }
                 } finally {
                     busy.set(false);
                     setButtonsEnabled(true);

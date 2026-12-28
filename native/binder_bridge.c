@@ -1,13 +1,13 @@
-// Изолированный binder-мост для userspace-контейнера GSI на realme 15 Pro 5G (ColorOS 17).
+// Изолированный binder-мост для userspace-контейнера GSI на ARM64 Android-устройствах.
 // Базируется на архитектуре Apache-2.0 binder bridge с жёсткой блокировкой всех
-// хостовых сервисов хранения, шифрования, установки и сброса (vold, installd, artd,
-// keystore2, gatekeeper, weaver, authsecret, recovery, uncrypt, update_engine).
+// хостовых сервисов хранения, шифрования, установки, OTA и сброса (vold, installd, artd,
+// keystore2, gatekeeper, weaver, authsecret, recovery, uncrypt, update_engine и OEM-аналогов).
 //
 // Соединяет два независимых контекста binder:
-//   HOST  - /dev/binderfs/binder хоста ColorOS 17 (только аппаратные HAL-сервисы)
+//   HOST  - /dev/binderfs/binder хостовой ОС (только аппаратные HAL-сервисы)
 //   GUEST - приватный экземпляр binderfs внутри контейнера GSI (свой servicemanager)
 //
-// Все критичные сервисы хоста (данные, ключи, сброс) жёстко запрещены в DENY[]
+// Все критичные сервисы хоста (данные, ключи, OTA, сброс) жёстко запрещены в DENY[]
 // и физически недоступны из гостя. Для Weaver и AuthSecret гость получает локальные
 // заглушки, отклоняющие вызовы, чтобы LockSettings не блокировался.
 #define _GNU_SOURCE
@@ -53,6 +53,7 @@ static const char *CTX_NAME[2] = {"host", "guest"};
 static int g_fd[2] = {-1, -1};
 static volatile int g_verbose = 0;
 
+static void logf_(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void logf_(const char *fmt, ...) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -553,7 +554,7 @@ static void use_bridge_camera_identity(const struct binder_transaction_data *tr,
     LOG("camera connect from uid %d: client identity not found", uid);
 }
 
-// На realme 15 Pro 5G (ColorOS 17) коды транзакций пробрасываются напрямую без сдвига.
+// Коды транзакций пробрасываются напрямую без сдвига.
 static uint32_t host_code(const struct binder_transaction_data *tr) {
     return tr->code;
 }
@@ -808,9 +809,9 @@ static int sm_add(int ctx, const char *name, node_t *nd, int32_t stab) {
     return ex;
 }
 
-// Жёсткий чёрный список сервисов хоста ColorOS 17: НИКОГДА не пробрасываются ни в одну сторону!
+// Жёсткий чёрный список сервисов хоста: НИКОГДА не пробрасываются ни в одну сторону!
 // Гарантирует физическую невозможность обращения гостя к хостовому /data, vold, installd, artd,
-// ключам шифрования, слотам Weaver и сервисам сброса/recovery.
+// ключам шифрования, слотам Weaver, NVRAM и сервисам OTA/сброса/recovery.
 static const char *DENY[] = {
     "manager",
     /* Хранилище, флаги и установка приложений хоста (гость запускает свои внутри guest_data) */
@@ -861,7 +862,7 @@ static const char *DENY[] = {
     "idmap",
     "media.codec",
     "media.metrics",
-    /* Защитные / служебные сервисы Oplus */
+    /* Защитные / служебные сервисы Oplus (realme / OPPO / OnePlus) */
     "oplus_recovery",
     "oplus_sec",
     "oplus_ota",
@@ -873,6 +874,26 @@ static const char *DENY[] = {
     "vendor.oplus.hardware.stability.",
     "vendor.oplus.hardware.engineer.",
     "vendor.oplus.hardware.subsys.",
+    /* Защитные / OTA / хранилище сервисы Xiaomi / HyperOS / MIUI */
+    "vendor.xiaomi.hardware.fbo.",
+    "vendor.xiaomi.hardware.otaservice.",
+    "vendor.xiaomi.hardware.mtdservice.",
+    "vendor.xiaomi.hardware.tidaservice.",
+    "miui.ota",
+    "miui_recovery",
+    /* Защитные / OTA / recovery сервисы vivo / iQOO */
+    "vivo_ota",
+    "vivo_recovery",
+    "vivo_sec",
+    "vendor.vivo.hardware.recovery.",
+    "vendor.vivo.hardware.ota.",
+    /* MediaTek NVRAM и общие сервисы OTA / recovery / сброса */
+    "vendor.mediatek.hardware.nvram.",
+    "nvram_agent_binder",
+    "vendor.google.hardware.boot.",
+    "recovery_service",
+    "ota_service",
+    "factory_reset",
     NULL,
 };
 static int denied(const char *name) {
