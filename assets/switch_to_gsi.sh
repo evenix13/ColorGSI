@@ -1,0 +1,356 @@
+#!/system/bin/sh
+# Этап 3 (оркестратор переключения): запуск GSI на realme 15 Pro 5G (ColorOS 17)
+# КРИТИЧНО: перед остановкой хостового zygote скрипт выходит из cgroup приложения
+# в корневой cgroup ядра, чтобы Android init не убил его вместе с zygote!
+
+set -eu
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+. "$SCRIPT_DIR/preflight_guard.sh"
+
+WATCHDOG_PID_FILE="$STAGE_DIR/key_watchdog.pid"
+SF_LOG_SINK_PID="$STAGE_DIR/sf_logsink.pid"
+BOOT_LOGCAT_PID="$STAGE_DIR/boot_logcat.pid"
+HOST_SUPPRESS_PID="$STAGE_DIR/host_suppress.pid"
+RESCUE_SUPPRESS_PID="$STAGE_DIR/rescue_suppress.pid"
+CONTAINER_PID_FILE="$STAGE_DIR/host_container.pid"
+ACTIVATOR_PID_FILE="$STAGE_DIR/ui_activator.pid"
+BOOT_LOGCAT_FILE="/data/local/tmp/gsi_boot_logcat.log"
+
+# Поиск resetprop (KernelSU / Magisk) для безопасного изменения системных свойств в памяти
+RP=""
+for cand in /data/adb/ksu/bin/resetprop /data/adb/magisk/resetprop /data/adb/ap/bin/resetprop "$(command -v resetprop 2>/dev/null || true)"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        RP="$cand"
+        break
+    fi
+done
+
+set_mem_prop() {
+    if [ -n "$RP" ]; then
+        "$RP" -n "$1" "$2" 2>/dev/null || "$RP" "$1" "$2" 2>/dev/null || true
+    else
+        setprop "$1" "$2" 2>/dev/null || true
+    fi
+}
+
+# Функция вывода с записью в общий лог /data/local/tmp/gsi_switcher.log
+sw_log() {
+    line="[switch] $*"
+    echo "$line"
+    echo "$(date '+%F %T' 2>/dev/null || echo TIME) $line" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+# Выход процесса из cgroup Android-приложения (иначе init убьёт его при ctl.stop zygote)
+escape_app_cgroup() {
+    pid="${1:-$$}"
+    for cg in \
+        /sys/fs/cgroup/cgroup.procs \
+        /dev/cpuctl/tasks \
+        /dev/cpuset/tasks \
+        /dev/blkio/tasks \
+        /dev/freezer/tasks; do
+        if [ -w "$cg" ]; then
+            echo "$pid" > "$cg" 2>/dev/null || true
+        fi
+    done
+}
+
+# Игнорируем HUP/TERM, чтобы скрипт пережил завершение хостового UI/приложения
+trap '' HUP TERM
+
+# Сразу переносим себя в корневые cgroup
+escape_app_cgroup "$$"
+
+sw_log "=== Этап 3: Переключение ColorOS 17 -> userspace-контейнер GSI (PID=$$) ==="
+
+# 1. Обязательные проверки безопасности (включая жёсткий запрет при активном PIN/пароле)
+run_full_preflight
+
+# Проверка, что контейнер подготовлен на Этапе 2
+if [ ! -f "$FLAGS_DIR/prepared" ] || [ ! -x "$ROOTFS_DIR/system/bin/app_process64" ]; then
+    sw_log "ОШИБКА: контейнер GSI не подготовлен. Сначала выполните Этап 2 (guest_prepare.sh)."
+    exit 1
+fi
+
+# 2. Снимок состояния блокировки хоста перед переключением
+backup_host_lockstate
+
+# 3. Разрешение privapp-permissions, защита FBE/Weaver хоста и отключение RescueParty (только в памяти!)
+sw_log "Настройка свойств совместимости GSI (privapp, FBE-защита, RescueParty, аудио, DNS)..."
+set_mem_prop ro.control_privapp_permissions log
+if [ -n "$RP" ]; then
+    # Только через resetprop -n (строго в памяти), чтобы не сохранять в /data/property хоста!
+    ORIG_CTYPE="$(getprop ro.crypto.type 2>/dev/null || echo file)"
+    ORIG_CSTATE="$(getprop ro.crypto.state 2>/dev/null || echo encrypted)"
+    printf '%s %s\n' "${ORIG_CTYPE:-file}" "${ORIG_CSTATE:-encrypted}" > "$FLAGS_DIR/orig_crypto_props"
+    # Гостевой /data изолирован в guest_data без ключей FBE в гостевом vold:
+    # без этого LockSettingsService падает в IVold.setCeStorageProtection ("EncryptionOptions not initialized")
+    set_mem_prop ro.crypto.type none
+    set_mem_prop ro.crypto.state unencrypted
+    set_mem_prop persist.sys.disable_rescue true
+    set_mem_prop persist.device_config.configuration.disable_rescue_party true
+    set_mem_prop persist.sys.enable_rescue_party false
+    sw_log "OK: в памяти (-n) выставлены ro.crypto.type=none, ro.crypto.state=unencrypted и отключён RescueParty (было: $ORIG_CTYPE/$ORIG_CSTATE)."
+fi
+set_mem_prop sys.rescue_boot_count 0
+set_mem_prop audio.offload.disable 1
+set_mem_prop audio.deep_buffer.media false
+chmod 666 /dev/socket/dnsproxyd 2>/dev/null || true
+
+# Изоляция аппаратных слотов Weaver хоста: создаём для гостя частную карту /metadata/password_slots/slot_map,
+# помечая слоты ColorOS (0..15 + все используемые хостом) как занятые другой ОС.
+SLOT_MAP="$STAGE_DIR/guest_slot_map"
+{
+    if [ -r /metadata/password_slots/slot_map ]; then
+        sed -n 's/^\([0-9][0-9]*\)=.*/\1/p' /metadata/password_slots/slot_map 2>/dev/null || true
+    fi
+    for wf in /data/system_de/*/spblob/*.weaver; do
+        [ -r "$wf" ] || continue
+        set -- $("$BB" od -An -tu1 -j1 -N4 "$wf" 2>/dev/null || true)
+        if [ $# -eq 4 ]; then
+            echo $(( ($1 << 24) | ($2 << 16) | ($3 << 8) | $4 ))
+        fi
+    done
+    i=0
+    while [ "$i" -lt 16 ]; do
+        echo "$i"
+        i=$((i + 1))
+    done
+} | grep -E '^[0-9]+$' | sort -un | while read -r slot_id; do
+    echo "${slot_id}=coloros"
+done > "$SLOT_MAP"
+chmod 600 "$SLOT_MAP" 2>/dev/null || true
+sw_log "OK: аппаратные слоты Weaver хоста защищены в $SLOT_MAP."
+
+# Фоновый сброс счётчика RescueParty, чтобы хостовый init не инициировал перезагрузку при рестарте zygote
+(
+    escape_app_cgroup "$$"
+    trap '' HUP TERM
+    while true; do
+        setprop sys.rescue_boot_count 0 2>/dev/null || true
+        sleep 15
+    done
+) </dev/null >/dev/null 2>&1 &
+echo "$!" > "$RESCUE_SUPPRESS_PID"
+
+# Очистка старых сетей хоста в netd (netId >= 100) пока хостовый system_server ещё отвечает
+if command -v dumpsys >/dev/null 2>&1 && command -v ndc >/dev/null 2>&1; then
+    net_ids="$(timeout 5 dumpsys netd 2>/dev/null | awk '$2 == "PHYSICAL" || $2 == "VIRTUAL" { if ($1 ~ /^[0-9]+$/) print $1 }' || true)"
+    for nid in $net_ids; do
+        [ "$nid" -ge 100 ] 2>/dev/null && timeout 2 ndc network destroy "$nid" >/dev/null 2>&1 || true
+    done
+fi
+
+# 4. Подавление шумных логов SurfaceFlinger/Parcel и запуск ограниченного сбора boot logcat
+sw_log "Подавление логов SurfaceFlinger и запуск диагностического boot logcat ($BOOT_LOGCAT_FILE)..."
+for tag in SurfaceFlinger AString libbinder.Parcel MediaCodecList AidlConversionCppNdk; do
+    setprop "log.tag.$tag" S 2>/dev/null || true
+done
+setprop persist.log.tag.SurfaceFlinger S 2>/dev/null || true
+
+if command -v logcat >/dev/null 2>&1; then
+    logcat -G 512K >/dev/null 2>&1 || true
+    logcat -c >/dev/null 2>&1 || true
+    (
+        escape_app_cgroup "$$"
+        trap '' HUP TERM
+        logcat -v time \
+            Zygote:V Zygote64:V AndroidRuntime:E SystemServer:I PackageManager:W ActivityManager:I \
+            SystemUI:W WindowManager:W DisplayManagerService:W linker:E art:W \
+            SurfaceFlinger:S AString:S libbinder.Parcel:S MediaCodecList:S ArtService:S Parcel:S '*:E' \
+            2>&1 | head -n 6000 > "$BOOT_LOGCAT_FILE"
+    ) </dev/null >/dev/null 2>&1 &
+    echo "$!" > "$BOOT_LOGCAT_PID"
+fi
+
+# 5. Очищаем возможный старый триггер BackToColorOS и запускаем нативный watchdog
+rm -rf "$STAGE_DIR/guest_data/local/tmp/gsi_return"
+mkdir -p "$STAGE_DIR/guest_data/local/tmp/gsi_return"
+chmod 777 "$STAGE_DIR/guest_data/local/tmp/gsi_return" 2>/dev/null || true
+
+RETURN_SCRIPT="$SCRIPT_DIR/return_to_coloros.sh"
+[ -x "$RETURN_SCRIPT" ] || RETURN_SCRIPT="$STAGE_DIR/bin/return_to_coloros.sh"
+
+KEY_WD_BIN="$SCRIPT_DIR/key_watchdog"
+[ -x "$KEY_WD_BIN" ] || KEY_WD_BIN="$STAGE_DIR/bin/key_watchdog"
+
+if [ -x "$KEY_WD_BIN" ]; then
+    sw_log "Запуск нативного watchdog кнопок ($KEY_WD_BIN)..."
+    "$KEY_WD_BIN" "$RETURN_SCRIPT" </dev/null >/dev/null 2>&1 &
+    WD_PID="$!"
+    escape_app_cgroup "$WD_PID"
+    echo "$WD_PID" > "$WATCHDOG_PID_FILE"
+    sw_log "OK: нативный watchdog запущен (PID=$WD_PID)."
+fi
+
+# 6. Остановка хостовых zygote/surfaceflinger/wificond/media.codec и UI ColorOS
+# КАТЕГОРИЧЕСКИ НЕ ТРОГАЕМ: audioserver, cameraserver, netd, mediaserver, модем и vendor HAL!
+sw_log "Остановка хостовых zygote, surfaceflinger, wificond и интерфейса ColorOS (HAL/аудио/камера/сеть работают)..."
+for svc in zygote zygote64 zygote_next surfaceflinger wificond media.codec media.metrics; do
+    st="$(getprop "init.svc.$svc" 2>/dev/null || true)"
+    if [ "$st" = "running" ] || [ "$st" = "restarting" ]; then
+        sw_log "  ctl.stop -> $svc"
+        setprop ctl.stop "$svc" 2>/dev/null || true
+    fi
+done
+
+for ui_proc in com.android.systemui com.android.launcher com.oplus.launcher; do
+    pids="$(pidof "$ui_proc" 2>/dev/null || true)"
+    if [ -n "$pids" ]; then
+        sw_log "  завершение UI-процесса хоста: $ui_proc ($pids)"
+        kill -TERM $pids 2>/dev/null || true
+    fi
+done
+
+sleep 1
+
+# Зачистка оставшихся хостовых процессов zygote/surfaceflinger/bootanimation до старта гостя
+for hproc in surfaceflinger bootanimation app_process64 zygote64 zygote_next system_server wificond media.codec media.metrics; do
+    hpids="$(pidof "$hproc" 2>/dev/null || true)"
+    [ -n "$hpids" ] && kill -9 $hpids 2>/dev/null || true
+done
+sleep 1
+
+# Фоновый подавитель хостового init: не даёт ColorOS воскрешать zygote/surfaceflinger/media.codec
+(
+    escape_app_cgroup "$$"
+    trap '' HUP TERM
+    while true; do
+        for svc in zygote zygote64 zygote_next surfaceflinger media.codec media.metrics; do
+            if [ "$(getprop "init.svc.$svc" 2>/dev/null || true)" = "running" ]; then
+                setprop ctl.stop "$svc" 2>/dev/null || true
+            fi
+        done
+        sleep 2
+    done
+) </dev/null >/dev/null 2>&1 &
+echo "$!" > "$HOST_SUPPRESS_PID"
+
+# 7. Вход в изолированный mount namespace и запуск гостевого контейнера через pivot_root
+INNER_SCRIPT="$SCRIPT_DIR/guest_inner.sh"
+[ -x "$INNER_SCRIPT" ] || INNER_SCRIPT="$STAGE_DIR/bin/guest_inner.sh"
+
+UNSHARE_BIN="$(command -v unshare 2>/dev/null || echo "$BB unshare")"
+sw_log "Запуск контейнера GSI через $UNSHARE_BIN -m $INNER_SCRIPT ..."
+date '+%F %T' > "$FLAGS_DIR/running"
+
+"$BB" setsid $UNSHARE_BIN -m /system/bin/sh "$INNER_SCRIPT" </dev/null >> "$LOG_FILE" 2>&1 &
+CONTAINER_PID="$!"
+escape_app_cgroup "$CONTAINER_PID"
+echo "$CONTAINER_PID" > "$CONTAINER_PID_FILE"
+sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
+
+# 8. Фоновый UI Activator: ждёт реальной готовности SystemUI (mStatusBar),
+# выравнивает права каталогов приложений, включает подсветку и запускает Home GSI!
+(
+    escape_app_cgroup "$$"
+    trap '' HUP TERM
+    ACT_LOG="/data/local/tmp/gsi_ui_activator.log"
+    DIAG_LOG="/data/local/tmp/gsi_home_diag.log"
+    echo "$(date '+%F %T') [activator] Ожидание готовности гостевого system_server и SystemUI (mStatusBar)..." > "$ACT_LOG"
+    tries=0
+    fixed_once=0
+    ss_seen_ticks=0
+    while [ "$tries" -lt 120 ]; do
+        sleep 2
+        tries=$((tries + 1))
+        SS_PID="$(pidof system_server 2>/dev/null | awk '{print $1}' || true)"
+
+        # Как только system_server создал packages.list — сразу выравниваем UID каталогов (для SystemUI/Launcher3)
+        if [ -n "$SS_PID" ] && [ "$fixed_once" -eq 0 ] && [ -s "$STAGE_DIR/guest_data/system/packages.list" ]; then
+            echo "$(date '+%F %T') [activator] Обнаружен packages.list -> запуск fix_app_dirs.sh..." >> "$ACT_LOG"
+            "$BB" nsenter -t "$SS_PID" -m /system/bin/sh /data/local/tmp/gsi_bin/fix_app_dirs.sh 2>/dev/null || true
+            fixed_once=1
+        fi
+
+        # Проверяем, не завершился ли контейнер досрочно (например, по жёсткой проверке изоляции)
+        if [ "$tries" -ge 15 ] && ! kill -0 "$CONTAINER_PID" 2>/dev/null \
+            && ! pidof binder_bridge >/dev/null 2>&1 \
+            && ! pidof zygote64 >/dev/null 2>&1 \
+            && ! pidof surfaceflinger >/dev/null 2>&1; then
+            echo "$(date '+%F %T') [activator] ВНИМАНИЕ: контейнер завершился досрочно (проверьте gsi_bridge.log и gsi_inner.log)!" >> "$ACT_LOG"
+            for glog in gsi_bridge.log gsi_installd.log gsi_sm.log gsi_keystore2.log gsi_inner.log; do
+                [ -f "$STAGE_DIR/guest_data/local/tmp/$glog" ] && cp -f "$STAGE_DIR/guest_data/local/tmp/$glog" "/data/local/tmp/$glog" 2>/dev/null || true
+            done
+            exit 1
+        fi
+
+        # Каждые 16 секунд пишем телеметрию живых процессов гостя
+        if [ $((tries % 8)) -eq 0 ]; then
+            Z_PID="$(pidof zygote64 2>/dev/null || pidof app_process64 2>/dev/null || echo none)"
+            SF_PID="$(pidof surfaceflinger 2>/dev/null || echo none)"
+            SUI_PID="$(pidof com.android.systemui 2>/dev/null || echo none)"
+            echo "$(date '+%F %T') [activator] Тик $tries/90: zygote=$Z_PID, system_server=${SS_PID:-none}, systemui=$SUI_PID, sf=$SF_PID" >> "$ACT_LOG"
+        fi
+
+        if [ -n "$SS_PID" ]; then
+            ss_seen_ticks=$((ss_seen_ticks + 1))
+            # Ждём именно появления mStatusBar (SystemUI готов!) или 65 тиков (~130 с для тяжёлых OEM GSI)
+            WIN_DUMP="$("$BB" nsenter -t "$SS_PID" -m /system/bin/dumpsys window 2>/dev/null || true)"
+            if echo "$WIN_DUMP" | grep -q "mStatusBar" || [ "$ss_seen_ticks" -ge 65 ]; then
+                echo "$(date '+%F %T') [activator] Готово к активации UI (PID=$SS_PID, ss_ticks=$ss_seen_ticks)! Выравниваем права и снимаем bootanimation..." >> "$ACT_LOG"
+                "$BB" nsenter -t "$SS_PID" -m /system/bin/sh /data/local/tmp/gsi_bin/fix_app_dirs.sh 2>/dev/null || true
+
+                # Гарантируем включённую подсветку панели realme/Qualcomm
+                if [ -w /sys/class/backlight/panel0-backlight/brightness ]; then
+                    cur_bl="$(cat /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || echo 0)"
+                    [ "${cur_bl:-0}" -lt 500 ] 2>/dev/null && echo 2048 > /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || true
+                fi
+
+                setprop service.bootanim.exit 1 2>/dev/null || true
+                BA_PID="$(pidof bootanimation 2>/dev/null || true)"
+                [ -n "$BA_PID" ] && kill -9 $BA_PID 2>/dev/null || true
+                sleep 1
+
+                # Выполняем команды внутри гостя с ЕГО собственным BOOTCLASSPATH (а не хостовым ColorOS 17!)
+                "$BB" nsenter -t "$SS_PID" -m /system/bin/sh -c '
+                    if [ -s /data/local/tmp/gsi_classpath.rc ]; then
+                        while read -r kw k v; do
+                            [ "$kw" = "export" ] && [ -n "$k" ] && [ -n "$v" ] && export "$k=$v"
+                        done < /data/local/tmp/gsi_classpath.rc
+                    fi
+                    /system/bin/svc power stayon true 2>/dev/null || true
+                    /system/bin/settings put global device_provisioned 1 2>/dev/null || true
+                    /system/bin/settings put secure user_setup_complete 1 2>/dev/null || true
+                    /system/bin/settings put system screen_brightness 200 2>/dev/null || true
+                    /system/bin/settings put system screen_off_timeout 1800000 2>/dev/null || true
+                    /system/bin/cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural 2>/dev/null || true
+                    /system/bin/settings put secure navigation_mode 2 2>/dev/null || true
+                    /system/bin/settings put global adb_enabled 1 2>/dev/null || true
+                    /system/bin/input keyevent 224 2>/dev/null || true
+                    /system/bin/input keyevent 82 2>/dev/null || true
+                    /system/bin/am unlock-user 0 2>/dev/null || true
+                    /system/bin/am start -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null || true
+                    /system/bin/sm mount "emulated;0" 2>/dev/null || true
+                ' 2>/dev/null || true
+                echo "$(date '+%F %T') [activator] Готово: Home активирован! Собираем снимок UI-диагностики..." >> "$ACT_LOG"
+
+                # Спустя 10 секунд сохраняем снимок окон, подсветки, процессов и свежих ошибок SystemUI/Launcher
+                sleep 10
+                {
+                    echo "=== $(date '+%F %T') HOME DIAGNOSTICS ==="
+                    echo "Backlight: $(cat /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || echo N/A) / $(cat /sys/class/backlight/panel0-backlight/max_brightness 2>/dev/null || echo N/A)"
+                    echo "--- Key processes ---"
+                    ps -A 2>/dev/null | grep -E 'zygote|system_server|surfaceflinger|systemui|launcher|trebuchet|nexuslauncher|miui\.home|bbk\.launcher|flyme\.launcher|nothing|settings|installd|binder_bridge' || true
+                    echo "--- Focused windows ---"
+                    "$BB" nsenter -t "$SS_PID" -m /system/bin/dumpsys window windows 2>/dev/null | grep -E 'Window #|mCurrentFocus|mFocusedApp|mStatusBar|isOnScreen|mViewVisibility' | head -n 60 || true
+                    echo "--- Recent crashes / ActivityManager / SystemUI ---"
+                    logcat -d -v time AndroidRuntime:E SystemUI:W ActivityManager:I WindowManager:W '*:E' ArtService:S Parcel:S SurfaceFlinger:S 2>/dev/null | tail -n 120 || true
+                } > "$DIAG_LOG" 2>&1
+
+                # Останавливаем фоновый сбор boot logcat после снимка
+                if [ -f "$BOOT_LOGCAT_PID" ]; then
+                    bl_pid="$(cat "$BOOT_LOGCAT_PID" 2>/dev/null | tr -d '\r\n' || true)"
+                    [ -n "$bl_pid" ] && kill -TERM "$bl_pid" 2>/dev/null || true
+                    rm -f "$BOOT_LOGCAT_PID"
+                fi
+                exit 0
+            fi
+        fi
+    done
+    echo "$(date '+%F %T') [activator] Таймаут ожидания WindowManager (240 с). Проверьте $BOOT_LOGCAT_FILE." >> "$ACT_LOG"
+) </dev/null >/dev/null 2>&1 &
+echo "$!" > "$ACTIVATOR_PID_FILE"
+
+sw_log "=== Переключение инициировано. Аварийный выход: VolUp + VolDown на 3 сек ==="

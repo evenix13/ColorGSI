@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Фирменная векторная картинка-обои ColorOS 17 (аврора + световые кольца) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="190dp"
+    android:viewportWidth="320"
+    android:viewportHeight="190">
+
+    <!-- Глубокий ночной фон -->
+    <path
+        android:fillColor="#0B172A"
+        android:pathData="M0,0 L320,0 L320,190 L0,190 Z" />
+
+    <!-- Волна 1 (голубая аврора) -->
+    <path
+        android:fillColor="#0284C7"
+        android:fillAlpha="0.55"
+        android:pathData="M0,120 C70,40 160,150 240,65 C280,25 305,35 320,50 L320,190 L0,190 Z" />
+
+    <!-- Волна 2 (изумрудно-бирюзовое свечение ColorOS) -->
+    <path
+        android:fillColor="#10B981"
+        android:fillAlpha="0.45"
+        android:pathData="M0,145 C90,75 180,165 265,95 C295,70 310,78 320,90 L320,190 L0,190 Z" />
+
+    <!-- Световые кольца ColorOS 17 -->
+    <path
+        android:fillColor="#38BDF8"
+        android:fillAlpha="0.32"
+        android:pathData="M248,22 A48,48 0 1,1 247.99,22 Z" />
+    <path
+        android:fillColor="#34D399"
+        android:fillAlpha="0.35"
+        android:pathData="M72,18 A34,34 0 1,1 71.99,18 Z" />
+    <path
+        android:fillColor="#60A5FA"
+        android:fillAlpha="0.22"
+        android:pathData="M160,36 A62,62 0 1,1 159.99,36 Z" />
+
+    <!-- Внутренний блик -->
+    <path
+        android:fillColor="#E0F2FE"
+        android:fillAlpha="0.14"
+        android:pathData="M160,54 A44,44 0 1,1 159.99,54 Z" />
+</vector>

@@ -1,0 +1,20 @@
+# Build outputs & signing keys
+build/
+out/
+keystore/
+*.apk
+*.idsig
+*.keystore
+*.jks
+
+# Compiled native static binaries & nested APK (rebuilt by build_apk.sh)
+assets/zygote_exec
+assets/key_watchdog
+assets/binder_bridge
+assets/simg2img
+assets/BackToColorOS.apk
+
+# Logs & temporary files
+*.log
+*.tmp
+.DS_Store

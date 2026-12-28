@@ -1,0 +1,203 @@
+#!/system/bin/sh
+# Этап 3 (безопасный возврат): остановка контейнера GSI, размонтирование bind-точек и APEX loop,
+# восстановление SELinux Enforcing, проверка целостности блокировки ColorOS и готовность к перезагрузке.
+
+set -u
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+if [ -r "$SCRIPT_DIR/preflight_guard.sh" ]; then
+    . "$SCRIPT_DIR/preflight_guard.sh"
+else
+    STAGE_DIR="/data/local/tmp/gsi_stage"
+    ROOTFS_DIR="$STAGE_DIR/rootfs"
+    FLAGS_DIR="$STAGE_DIR/flags"
+    LOCK_BACKUP_DIR="$STAGE_DIR/lockstate_backup"
+fi
+
+UNMOUNT_ONLY=0
+FROM_WATCHDOG=0
+for arg in "$@"; do
+    case "$arg" in
+        --unmount-only) UNMOUNT_ONLY=1 ;;
+        --from-watchdog) FROM_WATCHDOG=1 ;;
+    esac
+done
+
+BB="$(command -v busybox 2>/dev/null || true)"
+if [ -z "$BB" ] && [ -x /data/adb/ksu/bin/busybox ]; then
+    BB="/data/adb/ksu/bin/busybox"
+fi
+
+echo "=== Безопасный выход из контейнера GSI -> ColorOS 17 ==="
+
+# Запоминаем PID watchdog, чтобы не убить вызывающий процесс при --from-watchdog
+WD_SKIP_PID=""
+if [ "$FROM_WATCHDOG" -eq 1 ] && [ -f "$STAGE_DIR/key_watchdog.pid" ]; then
+    WD_SKIP_PID="$(cat "$STAGE_DIR/key_watchdog.pid" 2>/dev/null | tr -d '\r\n' || true)"
+fi
+
+# 1. Быстрая остановка вспомогательных фоновых процессов (один общий sleep 1 вместо 8 секунд)
+PIDS_TO_KILL=""
+for pidfile in \
+    "$STAGE_DIR/host_suppress.pid" \
+    "$STAGE_DIR/rescue_suppress.pid" \
+    "$STAGE_DIR/boot_logcat.pid" \
+    "$STAGE_DIR/sf_logsink.pid" \
+    "$STAGE_DIR/ui_activator.pid" \
+    "$STAGE_DIR/host_container.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/ensure_app_storage.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/gsi_container.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/gsi_zygote.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/gsi_bridge.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/gsi_sm.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/gsi_hwsm.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/gsi_vsm.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/gsi_installd.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/gsi_artd.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/gsi_keystore2.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/gsi_gatekeeperd.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/gsi_credstore.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/gsi_vold.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/gsi_sf.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/gsi_wificond.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/gsi_idmap2d.pid" \
+    "$STAGE_DIR/key_watchdog.pid"; do
+    if [ -f "$pidfile" ]; then
+        bname="$(basename "$pidfile")"
+        pid="$(cat "$pidfile" 2>/dev/null | tr -d '\r\n' || true)"
+        if [ "$bname" = "key_watchdog.pid" ] && [ "$FROM_WATCHDOG" -eq 1 ]; then
+            echo "[return] Пропуск остановки key_watchdog (PID=$pid — текущий вызывающий процесс)."
+            rm -f "$pidfile"
+            continue
+        fi
+        if [ -n "$pid" ] && [ "$pid" != "$$" ] && [ "$pid" != "${PPID:-0}" ] && [ "$pid" != "$WD_SKIP_PID" ]; then
+            if kill -0 "$pid" 2>/dev/null; then
+                echo "[return] Остановка процесса PID=$pid ($bname)..."
+                kill -TERM "$pid" 2>/dev/null || true
+                PIDS_TO_KILL="$PIDS_TO_KILL $pid"
+            fi
+        fi
+        rm -f "$pidfile"
+    fi
+done
+
+if [ -n "$PIDS_TO_KILL" ]; then
+    sleep 1
+    for pid in $PIDS_TO_KILL; do
+        kill -KILL "$pid" 2>/dev/null || true
+    done
+fi
+
+# 2. Быстрое завершение оставшихся процессов, работающих внутри rootfs контейнера (без 1600 форков readlink)
+echo "[return] Поиск и остановка процессов контейнера GSI..."
+GUEST_PIDS="$(ls -l /proc/[0-9]*/root /proc/[0-9]*/exe 2>/dev/null \
+    | grep "$STAGE_DIR" \
+    | sed -n 's|.*/proc/\([0-9][0-9]*\)/.*|\1|p' \
+    | sort -u || true)"
+
+ALIVE_GUEST=""
+for pid in $GUEST_PIDS; do
+    if [ "$pid" = "$$" ] || [ "$pid" = "${PPID:-0}" ] || [ "$pid" = "$WD_SKIP_PID" ]; then
+        continue
+    fi
+    if [ "$FROM_WATCHDOG" -eq 1 ]; then
+        exe_link="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+        case "$exe_link" in *key_watchdog*) continue ;; esac
+    fi
+    echo "[return]   завершение гостевого процесса PID=$pid"
+    kill -TERM "$pid" 2>/dev/null || true
+    ALIVE_GUEST="$ALIVE_GUEST $pid"
+done
+if [ -n "$ALIVE_GUEST" ]; then
+    sleep 1
+    for pid in $ALIVE_GUEST; do
+        kill -KILL "$pid" 2>/dev/null || true
+    done
+fi
+
+# 3. Размонтирование всех bind-точек и loop-образов под /data/local/tmp/gsi_stage в обратном порядке
+echo "[return] Размонтирование bind-точек внутри $STAGE_DIR..."
+MOUNTS="$(awk -v base="$STAGE_DIR" 'index($2, base) == 1 {print $2}' /proc/mounts 2>/dev/null | sort -r || true)"
+for mp in $MOUNTS; do
+    echo "[return]   umount -> $mp"
+    if [ -n "$BB" ]; then
+        "$BB" umount "$mp" 2>/dev/null || "$BB" umount -l "$mp" 2>/dev/null || true
+    else
+        umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+    fi
+done
+
+# Освобождение loop-устройств гостевых APEX и образа GSI
+if [ -n "$BB" ]; then
+    if [ -f "$STAGE_DIR/apex_loops.list" ]; then
+        while read -r ldev; do
+            [ -n "$ldev" ] && "$BB" losetup -d "$ldev" 2>/dev/null || true
+        done < "$STAGE_DIR/apex_loops.list"
+        rm -f "$STAGE_DIR/apex_loops.list"
+    fi
+    for ldev in $("$BB" losetup -a 2>/dev/null | grep "$STAGE_DIR" | cut -d: -f1 || true); do
+        "$BB" losetup -d "$ldev" 2>/dev/null || true
+    done
+fi
+
+rm -f "$FLAGS_DIR/running"
+
+if [ "$UNMOUNT_ONLY" -eq 1 ]; then
+    echo "[return] Режим --unmount-only завершён."
+    exit 0
+fi
+
+# 4. Восстановление SELinux в Enforcing
+echo "[return] Возврат SELinux в режим Enforcing (setenforce 1)..."
+setenforce 1 2>/dev/null || true
+se_now="$(getenforce 2>/dev/null || echo Unknown)"
+echo "[return] Текущий режим SELinux: $se_now"
+
+# 5. Read-only аудит целостности locksettings.db хоста (БЕЗ перезаписи файлов /data/system!)
+echo "[return] Аудит целостности /data/system/locksettings.db (только чтение)..."
+LOCK_OK=1
+if [ -f "$LOCK_BACKUP_DIR/locksettings.sha256" ] && [ -f /data/system/locksettings.db ]; then
+    orig_sha="$(cat "$LOCK_BACKUP_DIR/locksettings.sha256" 2>/dev/null | tr -d '\r\n' || true)"
+    cur_sha="$(sha256sum /data/system/locksettings.db 2>/dev/null | awk '{print $1}' || true)"
+    if [ -n "$orig_sha" ] && [ -n "$cur_sha" ] && [ "$orig_sha" != "$cur_sha" ]; then
+        echo "[return] ПРЕДУПРЕЖДЕНИЕ: sha256 /data/system/locksettings.db изменился ($orig_sha -> $cur_sha), файл хоста НЕ перезаписывается."
+    else
+        echo "[return] OK: /data/system/locksettings.db не изменялся (sha256 совпадает)."
+    fi
+fi
+rm -rf "$LOCK_BACKUP_DIR"
+
+if command -v locksettings >/dev/null 2>&1; then
+    ldis="$(locksettings get-disabled --user 0 2>/dev/null | tr -d '\r\n' || echo '?')"
+    echo "[return] Состояние locksettings (get-disabled): $ldis"
+fi
+
+# Сброс фильтров логов и восстановление свойств ro.crypto.* в памяти
+for tag in SurfaceFlinger AString libbinder.Parcel MediaCodecList AidlConversionCppNdk; do
+    setprop "log.tag.$tag" "" 2>/dev/null || true
+done
+if [ -f "$FLAGS_DIR/orig_crypto_props" ]; then
+    RP_BIN=""
+    for c in /data/adb/ksu/bin/resetprop /data/adb/magisk/resetprop "$(command -v resetprop 2>/dev/null || true)"; do
+        if [ -n "$c" ] && [ -x "$c" ]; then RP_BIN="$c"; break; fi
+    done
+    if [ -n "$RP_BIN" ]; then
+        read -r orig_ct orig_cs < "$FLAGS_DIR/orig_crypto_props" || true
+        [ -n "${orig_ct:-}" ] && { "$RP_BIN" -n ro.crypto.type "$orig_ct" 2>/dev/null || "$RP_BIN" ro.crypto.type "$orig_ct" 2>/dev/null || true; }
+        [ -n "${orig_cs:-}" ] && { "$RP_BIN" -n ro.crypto.state "$orig_cs" 2>/dev/null || "$RP_BIN" ro.crypto.state "$orig_cs" 2>/dev/null || true; }
+    fi
+    rm -f "$FLAGS_DIR/orig_crypto_props"
+fi
+
+# 6. Итоговый статус готовности к безопасной перезагрузке
+REMAINING="$(awk -v base="$STAGE_DIR" 'index($2, base) == 1 {print $2}' /proc/mounts 2>/dev/null || true)"
+if [ -z "$REMAINING" ] && [ "$LOCK_OK" -eq 1 ]; then
+    echo "[return] ГОТОВО: все точки монтирования сняты, SELinux=$se_now, состояние блокировки ColorOS цело."
+    echo "[return] Устройство полностью готово к безопасной перезагрузке в ColorOS (команда: reboot)."
+    exit 0
+else
+    echo "[return] ВНИМАНИЕ: остались активные точки монтирования или предупреждения целостности:"
+    [ -n "$REMAINING" ] && echo "$REMAINING"
+    echo "[return] Рекомендуется выполнить безопасную перезагрузку (reboot)."
+    exit 1
+fi

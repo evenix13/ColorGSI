@@ -1,0 +1,894 @@
+#!/system/bin/sh
+# Этап 3 (внутренний скрипт контейнера): bind-монтирование разделов хоста,
+# монтирование собственных APEX-модулей GSI, pivot_root в гостевой rootfs,
+# запуск гостевых surfaceflinger/bootanimation/vold/wificond/idmap2d,
+# вычисление гостевого BOOTCLASSPATH через derive_classpath и запуск zygote_exec.
+
+set -eu
+
+STAGE_DIR="/data/local/tmp/gsi_stage"
+ROOTFS_DIR="$STAGE_DIR/rootfs"
+GUEST_DATA_DIR="$STAGE_DIR/guest_data"
+BIN_DIR="$STAGE_DIR/bin"
+APEX_DIR="$STAGE_DIR/apex_payloads"
+FLAGS_DIR="$STAGE_DIR/flags"
+LOOPS_LIST="$STAGE_DIR/apex_loops.list"
+INNER_LOG="/data/local/tmp/gsi_inner.log"
+
+# Поиск busybox
+BB=""
+for c in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /system/bin/busybox "$(command -v busybox 2>/dev/null || true)"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then
+        BB="$c"
+        break
+    fi
+done
+if [ -z "$BB" ]; then
+    echo "[guest_inner] ОШИБКА: busybox не найден." >&2
+    exit 1
+fi
+
+log() {
+    echo "$(date '+%F %T' 2>/dev/null || echo TIME) [guest_inner] $*"
+}
+
+log "=== Вход в изолированный mount namespace (realme 15 Pro 5G -> GSI) ==="
+
+# Делаем все монтирования приватными в этом namespace, чтобы не затронуть хост
+"$BB" mount --make-rprivate /
+
+# Создаём рабочую tmpfs-оболочку вокруг read-only rootfs для безопасных bind-точек
+NEWROOT="$STAGE_DIR/mnt_pivot"
+mkdir -p "$NEWROOT"
+"$BB" mount -t tmpfs -o mode=755 tmpfs "$NEWROOT"
+
+# Привязываем все верхние каталоги и ссылки из смонтированного GSI rootfs
+log "Сборка корневого дерева нового rootfs из $ROOTFS_DIR..."
+for item in "$ROOTFS_DIR"/*; do
+    base="$(basename "$item")"
+    case "$base" in
+        proc|sys|dev|data|data_mirror|mnt|storage|vendor|odm|vendor_dlkm|system_dlkm|apex|bootstrap-apex|linkerconfig|metadata|cache|postinstall|tmp)
+            continue
+            ;;
+    esac
+    if [ -L "$item" ]; then
+        cp -P "$item" "$NEWROOT/$base"
+    elif [ -d "$item" ]; then
+        mkdir -p "$NEWROOT/$base"
+        "$BB" mount --bind "$item" "$NEWROOT/$base"
+    elif [ -f "$item" ]; then
+        touch "$NEWROOT/$base"
+        "$BB" mount --bind "$item" "$NEWROOT/$base"
+    fi
+done
+
+# Обязательные каталоги контейнера и точка для старого корня (postinstall)
+for d in proc sys dev data data_mirror mnt storage vendor odm vendor_dlkm system_dlkm apex bootstrap-apex linkerconfig metadata cache postinstall tmp; do
+    mkdir -p "$NEWROOT/$d"
+done
+
+# Изолированный /cache (гость физически не может записать /cache/recovery/command на хост)
+"$BB" mount -t tmpfs -o mode=755 tmpfs "$NEWROOT/cache" 2>/dev/null || true
+
+# Изолированный /metadata (гость не имеет доступа к хостовым слотам Weaver / lockstate)
+"$BB" mount -t tmpfs -o mode=755 tmpfs "$NEWROOT/metadata" 2>/dev/null || true
+if [ -s "$STAGE_DIR/guest_slot_map" ]; then
+    mkdir -p "$NEWROOT/metadata/password_slots"
+    cp -f "$STAGE_DIR/guest_slot_map" "$NEWROOT/metadata/password_slots/slot_map" 2>/dev/null || true
+    chown 1000:1000 "$NEWROOT/metadata/password_slots" "$NEWROOT/metadata/password_slots/slot_map" 2>/dev/null || true
+    chmod 700 "$NEWROOT/metadata/password_slots" 2>/dev/null || true
+    chmod 600 "$NEWROOT/metadata/password_slots/slot_map" 2>/dev/null || true
+fi
+
+# Проброс системных виртуальных ФС (/dev, /sys) и аппаратных разделов хоста (Adreno 722 / Qualcomm HAL)
+log "Bind-монтирование /dev, /sys, /vendor, /odm, Oplus /my_* (RO), linkerconfig и bootstrap-apex..."
+"$BB" mount --rbind /dev "$NEWROOT/dev"
+"$BB" mount --rbind /sys "$NEWROOT/sys"
+
+for hdir in /vendor /odm /vendor_dlkm /system_dlkm /bootstrap-apex /linkerconfig; do
+    if [ -d "$hdir" ]; then
+        "$BB" mount --rbind "$hdir" "$NEWROOT$hdir" 2>/dev/null || "$BB" mount --bind "$hdir" "$NEWROOT$hdir" || true
+    fi
+done
+
+# Проброс Oplus-разделов (/my_product, /my_stock и др.) ТОЛЬКО В READ-ONLY:
+# в ColorOS 17 симлинки из /odm/etc и /vendor/etc (например media_profiles_V1_0.xml, конфиги камеры и аудио)
+# ведут именно в /my_product и /my_stock; без них libmedia.so падает в MediaProfiles.cpp!
+MY_BOUND=0
+for mdir in /my_product /my_stock /my_region /my_heytap /my_carrier /my_company /my_engineering /my_preload /my_bigball /my_manifest; do
+    if [ -d "$mdir" ]; then
+        mkdir -p "$NEWROOT$mdir"
+        if "$BB" mount --bind "$mdir" "$NEWROOT$mdir" 2>/dev/null; then
+            "$BB" mount -o remount,ro,bind "$NEWROOT$mdir" 2>/dev/null || true
+            MY_BOUND=$((MY_BOUND + 1))
+        fi
+    fi
+done
+log "Подключено разделов Oplus (/my_*, read-only): $MY_BOUND."
+
+# Настройка /apex: свежий tmpfs + собственные APEX-модули GSI (ART/Runtime/Framework) + добор с хоста
+log "Настройка /apex: подключение извлечённых APEX-модулей GSI..."
+"$BB" mount -t tmpfs -o mode=755 tmpfs "$NEWROOT/apex"
+if [ -f /apex/apex-info-list.xml ]; then
+    cp -f /apex/apex-info-list.xml "$NEWROOT/apex/apex-info-list.xml" 2>/dev/null || true
+    chmod 644 "$NEWROOT/apex/apex-info-list.xml" 2>/dev/null || true
+fi
+
+# Функция безопасного выделения loop-устройства (с автосозданием узлов при нехватке)
+alloc_loop() {
+    ldev="$("$BB" losetup -f 2>/dev/null || true)"
+    if [ -n "$ldev" ] && [ -b "$ldev" ]; then
+        echo "$ldev"
+        return 0
+    fi
+    maxp="$(cat /sys/module/loop/parameters/max_part 2>/dev/null | tr -d '\r\n' || echo 0)"
+    case "$maxp" in ''|*[!0-9]*) maxp=0 ;; esac
+    step=$((maxp + 1))
+    i=50
+    while [ "$i" -lt 130 ]; do
+        cand="/dev/block/loop$i"
+        if [ ! -b "$cand" ]; then
+            mknod "$cand" b 7 $((i * step)) 2>/dev/null || true
+        fi
+        i=$((i + 1))
+    done
+    "$BB" losetup -f 2>/dev/null || true
+}
+
+: > "$LOOPS_LIST" 2>/dev/null || true
+MOUNTED_GSI_APEX=0
+if [ -d "$APEX_DIR" ]; then
+    for img in "$APEX_DIR"/*.img; do
+        [ -s "$img" ] || continue
+        apex_name="$(basename "$img" .img)"
+        dest="$NEWROOT/apex/$apex_name"
+        mkdir -p "$dest"
+        loop_dev="$(alloc_loop || true)"
+        if [ -n "$loop_dev" ] && "$BB" losetup "$loop_dev" "$img" 2>/dev/null; then
+            if mount -t ext4 -o ro "$loop_dev" "$dest" 2>/dev/null || \
+               mount -t erofs -o ro "$loop_dev" "$dest" 2>/dev/null || \
+               "$BB" mount -o ro "$loop_dev" "$dest" 2>/dev/null; then
+                echo "$loop_dev" >> "$LOOPS_LIST"
+                MOUNTED_GSI_APEX=$((MOUNTED_GSI_APEX + 1))
+            else
+                "$BB" losetup -d "$loop_dev" 2>/dev/null || true
+            fi
+        fi
+    done
+fi
+log "Подключено гостевых APEX-модулей через loop: $MOUNTED_GSI_APEX."
+
+# Поддержка flattened APEX-каталогов внутри OEM/кастомных GSI (HyperOS, OriginOS, Flyme, NothingOS, LineageOS):
+# многие порты содержат распакованные каталоги /system/apex/com.android.* вместо .apex/.capex.
+FLAT_GSI_APEX=0
+for flat_src in "$ROOTFS_DIR"/system/apex/* "$ROOTFS_DIR"/system/system_ext/apex/* "$ROOTFS_DIR"/system/product/apex/*; do
+    [ -d "$flat_src" ] && [ ! -L "$flat_src" ] || continue
+    if [ ! -e "$flat_src/apex_manifest.pb" ] && [ ! -e "$flat_src/apex_manifest.json" ]; then
+        continue
+    fi
+    flat_name="$(basename "$flat_src")"
+    flat_clean="${flat_name%%@*}"
+    # Нормализуем com.google.android.* -> com.android.* если внутри нет отдельного имени
+    case "$flat_clean" in
+        com.google.android.*)
+            flat_short="${flat_clean#com.google.android.}"
+            case "$flat_short" in
+                art|i18n|runtime|sdkext|conscrypt|tzdata|permission|wifi|tethering|mediaprovider|bt|btservices|nfcservices|extservices|cellbroadcast|adservices|appsearch|configinfrastructure|crashrecovery|devicelock|healthfitness|ipsec|media|media.swcodec|neuralnetworks|ondevicepersonalization|os.statsd|profiling|resolv|rkpd|scheduling|uwb)
+                    flat_clean="com.android.${flat_short}"
+                    ;;
+            esac
+            ;;
+    esac
+    if [ ! -e "$NEWROOT/apex/$flat_clean/apex_manifest.pb" ] && [ ! -e "$NEWROOT/apex/$flat_clean/apex_manifest.json" ]; then
+        mkdir -p "$NEWROOT/apex/$flat_clean"
+        if "$BB" mount --bind "$flat_src" "$NEWROOT/apex/$flat_clean" 2>/dev/null; then
+            "$BB" mount -o remount,ro,bind "$NEWROOT/apex/$flat_clean" 2>/dev/null || true
+            FLAT_GSI_APEX=$((FLAT_GSI_APEX + 1))
+        fi
+    fi
+done
+[ "$FLAT_GSI_APEX" -gt 0 ] && log "Подключено гостевых flattened APEX-каталогов: $FLAT_GSI_APEX."
+
+# Подключение оставшихся APEX хоста (пропуская Oplus/Realme и уже смонтированные гостевые APEX)
+HOST_APEX_BOUND=0
+for a in /apex/*; do
+    [ -d "$a" ] || continue
+    base="$(basename "$a")"
+    case "$base" in
+        *oplus*|*oppo*|*realme*|*heytap*)
+            continue
+            ;;
+    esac
+    # Если уже смонтирован из GSI (loop или flattened), то и базовое имя, и хостовые @version-ветки
+    # привязываем к гостевому APEX, чтобы исключить смешивание ART/библиотек ColorOS 17 с GSI!
+    base_clean="${base%%@*}"
+    if [ -e "$NEWROOT/apex/$base_clean/apex_manifest.pb" ] || [ -e "$NEWROOT/apex/$base_clean/apex_manifest.json" ]; then
+        if [ "$base" = "$base_clean" ]; then
+            continue
+        fi
+        mkdir -p "$NEWROOT/apex/$base"
+        if "$BB" mount --bind "$NEWROOT/apex/$base_clean" "$NEWROOT/apex/$base" 2>/dev/null; then
+            "$BB" mount -o remount,ro,bind "$NEWROOT/apex/$base" 2>/dev/null || true
+            HOST_APEX_BOUND=$((HOST_APEX_BOUND + 1))
+        fi
+        continue
+    fi
+    if [ ! -e "$NEWROOT/apex/$base/apex_manifest.pb" ] && [ ! -e "$NEWROOT/apex/$base/apex_manifest.json" ]; then
+        mkdir -p "$NEWROOT/apex/$base"
+        if "$BB" mount --bind "$a" "$NEWROOT/apex/$base" 2>/dev/null; then
+            HOST_APEX_BOUND=$((HOST_APEX_BOUND + 1))
+        fi
+    fi
+done
+log "Доподключено хостовых APEX-каталогов: $HOST_APEX_BOUND."
+
+# Общая защита от дублей VINTF-манифестов между /apex/*/etc/vintf/*.xml и /system/etc/vintf/manifest/*.xml:
+# любой конфликт FqInstance в libvintf роняет загрузку всего framework-манифеста в servicemanager!
+EMPTY_VINTF="$STAGE_DIR/empty_vintf_manifest.xml"
+printf '<manifest version="1.0" type="framework"/>\n' > "$EMPTY_VINTF"
+chmod 644 "$EMPTY_VINTF" 2>/dev/null || true
+VINTF_MASKED=0
+SYS_VINTF_FQNS=""
+for sv in "$NEWROOT"/system/etc/vintf/manifest/*.xml \
+          "$NEWROOT"/system/system_ext/etc/vintf/manifest/*.xml \
+          "$NEWROOT"/system/product/etc/vintf/manifest/*.xml \
+          "$NEWROOT"/system_ext/etc/vintf/manifest/*.xml \
+          "$NEWROOT"/product/etc/vintf/manifest/*.xml; do
+    [ -f "$sv" ] || continue
+    SYS_VINTF_FQNS="$SYS_VINTF_FQNS $(sed -n 's/.*<fqname>\([^<]*\)<\/fqname>.*/\1/p' "$sv" 2>/dev/null || true)"
+done
+for av in "$NEWROOT"/apex/*/etc/vintf/*.xml; do
+    [ -f "$av" ] || continue
+    av_base="$(basename "$av")"
+    conflict=0
+    if [ -f "$NEWROOT/system/etc/vintf/manifest/$av_base" ] || \
+       [ -f "$NEWROOT/system/system_ext/etc/vintf/manifest/$av_base" ] || \
+       [ -f "$NEWROOT/system/product/etc/vintf/manifest/$av_base" ] || \
+       [ -f "$NEWROOT/system_ext/etc/vintf/manifest/$av_base" ] || \
+       [ -f "$NEWROOT/product/etc/vintf/manifest/$av_base" ]; then
+        conflict=1
+    elif [ -n "$SYS_VINTF_FQNS" ]; then
+        for afq in $(sed -n 's/.*<fqname>\([^<]*\)<\/fqname>.*/\1/p' "$av" 2>/dev/null || true); do
+            case " $SYS_VINTF_FQNS " in
+                *" $afq "*) conflict=1; break ;;
+            esac
+        done
+    fi
+    if [ "$conflict" -eq 1 ]; then
+        if "$BB" mount --bind "$EMPTY_VINTF" "$av" 2>/dev/null; then
+            "$BB" mount -o remount,ro,bind "$av" 2>/dev/null || true
+            VINTF_MASKED=$((VINTF_MASKED + 1))
+            log "OK [VINTF]: замаскирован дублирующий фрагмент APEX -> ${av#$NEWROOT}"
+        fi
+    fi
+done
+[ "$VINTF_MASKED" -gt 0 ] && log "Всего замаскировано конфликтующих VINTF-фрагментов APEX: $VINTF_MASKED."
+
+# Критично для PackageManagerService (scanApexPackages): /system/apex, /system_ext/apex и /product/apex
+# должны полностью совпадать с тем, что видит хостовый apexd.
+# В ARM64 A/B GSI /system_ext и /product обычно являются симлинками на /system/system_ext и /system/product,
+# а подкаталог apex/ внутри RO-образа может отсутствовать — поэтому используем безопасную tmpfs-обёртку.
+bind_host_subapex() {
+    host_apex="$1"
+    src_parent="$2"
+    dst_parent="$3"
+    [ -d "$host_apex" ] || return 0
+    [ -d "$src_parent" ] && [ -d "$dst_parent" ] && [ ! -L "$dst_parent" ] || return 0
+
+    if [ -d "$dst_parent/apex" ] && [ ! -L "$dst_parent/apex" ]; then
+        "$BB" mount --bind "$host_apex" "$dst_parent/apex" 2>/dev/null && \
+            log "OK: bind $host_apex -> $dst_parent/apex" || true
+        return 0
+    fi
+
+    # В read-only образе нет каталога apex/ — собираем лёгкую tmpfs-обёртку поверх dst_parent
+    if "$BB" mount -t tmpfs -o mode=755 tmpfs "$dst_parent" 2>/dev/null; then
+        for sub in "$src_parent"/*; do
+            [ -e "$sub" ] || [ -L "$sub" ] || continue
+            sbase="$(basename "$sub")"
+            [ "$sbase" = "apex" ] && continue
+            if [ -L "$sub" ]; then
+                cp -P "$sub" "$dst_parent/$sbase"
+            elif [ -d "$sub" ]; then
+                mkdir -p "$dst_parent/$sbase"
+                "$BB" mount --bind "$sub" "$dst_parent/$sbase" 2>/dev/null || true
+            elif [ -f "$sub" ]; then
+                touch "$dst_parent/$sbase"
+                "$BB" mount --bind "$sub" "$dst_parent/$sbase" 2>/dev/null || true
+            fi
+        done
+        mkdir -p "$dst_parent/apex"
+        if "$BB" mount --bind "$host_apex" "$dst_parent/apex" 2>/dev/null; then
+            log "OK: bind (через tmpfs-обёртку) $host_apex -> $dst_parent/apex"
+        fi
+    fi
+}
+
+# /system/apex
+bind_host_subapex /system/apex "$ROOTFS_DIR/system" "$NEWROOT/system"
+
+# /system_ext/apex (учитываем и /system/system_ext, и отдельный /system_ext)
+if [ -d "$NEWROOT/system/system_ext" ] && [ ! -L "$NEWROOT/system/system_ext" ]; then
+    bind_host_subapex /system_ext/apex "$ROOTFS_DIR/system/system_ext" "$NEWROOT/system/system_ext"
+elif [ -d "$NEWROOT/system_ext" ] && [ ! -L "$NEWROOT/system_ext" ]; then
+    bind_host_subapex /system_ext/apex "$ROOTFS_DIR/system_ext" "$NEWROOT/system_ext"
+fi
+
+# /product/apex (учитываем и /system/product, и отдельный /product)
+if [ -d "$NEWROOT/system/product" ] && [ ! -L "$NEWROOT/system/product" ]; then
+    bind_host_subapex /product/apex "$ROOTFS_DIR/system/product" "$NEWROOT/system/product"
+elif [ -d "$NEWROOT/product" ] && [ ! -L "$NEWROOT/product" ]; then
+    bind_host_subapex /product/apex "$ROOTFS_DIR/product" "$NEWROOT/product"
+fi
+
+# Проброс APK из гостевых APEX, которых нет в хостовом apexd ColorOS 17 (com.android.bt, com.android.nfcservices):
+# хостовый apexd не сообщает PackageManagerService про com.android.bt, из-за чего пропадает com.android.bluetooth
+# и BluetoothManagerService роняет system_server ("No services can handle intent android.bluetooth.IBluetooth").
+# Подключаем такие APK (+ их .so в lib/arm64) в /system/system_ext/{app,priv-app} через лёгкую tmpfs-обёртку.
+ensure_writable_sysdir() {
+    src_dir="$1"
+    dst_dir="$2"
+    [ -d "$src_dir" ] && [ -d "$dst_dir" ] || return 1
+    # Если уже смонтирован наш tmpfs поверх dst_dir — повторно не монтируем
+    if grep -q " $dst_dir tmpfs " /proc/mounts 2>/dev/null; then
+        return 0
+    fi
+    "$BB" mount -t tmpfs -o mode=755 tmpfs "$dst_dir" 2>/dev/null || return 1
+    for item in "$src_dir"/*; do
+        [ -e "$item" ] || [ -L "$item" ] || continue
+        ib="$(basename "$item")"
+        if [ -L "$item" ]; then
+            cp -P "$item" "$dst_dir/$ib"
+        elif [ -d "$item" ]; then
+            mkdir -p "$dst_dir/$ib"
+            "$BB" mount --bind "$item" "$dst_dir/$ib" 2>/dev/null || true
+        elif [ -f "$item" ]; then
+            touch "$dst_dir/$ib"
+            "$BB" mount --bind "$item" "$dst_dir/$ib" 2>/dev/null || true
+        fi
+    done
+    return 0
+}
+
+expose_missing_apex_apks() {
+    apex_name="$1"
+    apex_root="$NEWROOT/apex/$apex_name"
+    # Пропускаем, если этот APEX есть у хоста (тогда apexd сам передаст его в PackageManagerService)
+    [ -d "/apex/$apex_name" ] && return 0
+    [ -d "$apex_root" ] || return 0
+
+    for bucket in app priv-app; do
+        [ -d "$apex_root/$bucket" ] || continue
+        for app_dir in "$apex_root/$bucket"/*; do
+            [ -d "$app_dir" ] || continue
+            app_base="$(basename "$app_dir")"
+            # Ищем основной APK внутри каталога приложения APEX
+            apk_file=""
+            for cand in "$app_dir"/*.apk; do
+                if [ -f "$cand" ]; then
+                    apk_file="$cand"
+                    break
+                fi
+            done
+            [ -n "$apk_file" ] || continue
+
+            src_bucket=""
+            dst_bucket=""
+            rel_bucket=""
+            for base_pair in "system/system_ext:/system_ext" "system/product:/product" "system_ext:/system_ext" "product:/product" "system:/system"; do
+                bp="${base_pair%%:*}"
+                rp="${base_pair##*:}"
+                if [ -d "$ROOTFS_DIR/$bp/$bucket" ] && [ -d "$NEWROOT/$bp/$bucket" ]; then
+                    src_bucket="$ROOTFS_DIR/$bp/$bucket"
+                    dst_bucket="$NEWROOT/$bp/$bucket"
+                    rel_bucket="$rp/$bucket"
+                    break
+                fi
+            done
+            if [ -n "$src_bucket" ] && ensure_writable_sysdir "$src_bucket" "$dst_bucket"; then
+                clean_name="${app_base%%@*}"
+                target_app="$dst_bucket/$clean_name"
+                [ -e "$target_app" ] && continue
+                mkdir -p "$target_app/lib/arm64"
+                apk_name="$(basename "$apk_file")"
+                touch "$target_app/$apk_name"
+                "$BB" mount --bind "$apk_file" "$target_app/$apk_name" 2>/dev/null || cp -f "$apk_file" "$target_app/$apk_name"
+                chmod 644 "$target_app/$apk_name" 2>/dev/null || true
+
+                # Подключаем нативные .so из lib/arm64 приложения и из lib64 самого APEX
+                for lib_src in "$app_dir"/lib/arm64/*.so "$apex_root"/lib64/*.so; do
+                    [ -f "$lib_src" ] || continue
+                    lb="$(basename "$lib_src")"
+                    if [ ! -e "$target_app/lib/arm64/$lb" ]; then
+                        touch "$target_app/lib/arm64/$lb"
+                        "$BB" mount --bind "$lib_src" "$target_app/lib/arm64/$lb" 2>/dev/null || true
+                    fi
+                done
+                log "OK: проброшен APK из гостевого APEX ($apex_name) -> $rel_bucket/$clean_name/$apk_name"
+            fi
+        done
+    done
+}
+
+# Пробрасываем APK из ВСЕХ гостевых APEX, которых нет в хостовом /apex/ ColorOS 17
+for gapex in "$NEWROOT"/apex/*; do
+    [ -d "$gapex" ] || continue
+    gname="$(basename "$gapex")"
+    case "$gname" in *@*) continue ;; esac
+    expose_missing_apex_apks "$gname"
+done
+
+# Инъекция системного приложения «Back to ColorOS» прямо в лаунчер гостевого GSI
+BACK_APK="$BIN_DIR/BackToColorOS.apk"
+[ -f "$BACK_APK" ] || BACK_APK="$STAGE_DIR/scripts/BackToColorOS.apk"
+if [ -f "$BACK_APK" ]; then
+    for base_pair in "system/system_ext:/system_ext" "system/product:/product" "system_ext:/system_ext" "product:/product" "system:/system"; do
+        bp="${base_pair%%:*}"
+        rp="${base_pair##*:}"
+        if [ -d "$ROOTFS_DIR/$bp/app" ] && [ -d "$NEWROOT/$bp/app" ]; then
+            if ensure_writable_sysdir "$ROOTFS_DIR/$bp/app" "$NEWROOT/$bp/app"; then
+                mkdir -p "$NEWROOT/$bp/app/BackToColorOS"
+                cp -f "$BACK_APK" "$NEWROOT/$bp/app/BackToColorOS/BackToColorOS.apk" 2>/dev/null || true
+                chmod 755 "$NEWROOT/$bp/app/BackToColorOS" 2>/dev/null || true
+                chmod 644 "$NEWROOT/$bp/app/BackToColorOS/BackToColorOS.apk" 2>/dev/null || true
+                log "OK: приложение Back to ColorOS внедрено -> $rp/app/BackToColorOS/BackToColorOS.apk"
+            fi
+            break
+        fi
+    done
+fi
+
+# Строгая изоляция данных гостя (по умолчанию активна): монтируем исключительно $GUEST_DATA_DIR в /data
+if [ -f "$FLAGS_DIR/isolate_guest" ]; then
+    log "Строгий режим изоляции данных активен: /data -> $GUEST_DATA_DIR."
+fi
+"$BB" mount --bind "$GUEST_DATA_DIR" "$NEWROOT/data"
+
+# Только чтение (RO) для /data/apex хоста, чтобы apexd-ссылки не ломались при сохранении изоляции
+if [ -d /data/apex ]; then
+    mkdir -p "$NEWROOT/data/apex"
+    if "$BB" mount --bind /data/apex "$NEWROOT/data/apex" 2>/dev/null; then
+        "$BB" mount -o remount,ro,bind "$NEWROOT/data/apex" 2>/dev/null || true
+    fi
+fi
+
+# Копируем бинарники контейнера (с предварительным rm -f для защиты от ETXTBSY)
+mkdir -p "$NEWROOT/data/local/tmp/gsi_bin"
+rm -f "$NEWROOT/data/local/tmp/gsi_bin/busybox" "$NEWROOT/data/local/tmp/gsi_bin/resetprop"
+cp -f "$BB" "$NEWROOT/data/local/tmp/gsi_bin/busybox"
+chmod 755 "$NEWROOT/data/local/tmp/gsi_bin/busybox"
+for rp_cand in /data/adb/ksu/bin/resetprop /data/adb/magisk/resetprop /data/adb/ap/bin/resetprop; do
+    if [ -x "$rp_cand" ]; then
+        cp -f "$rp_cand" "$NEWROOT/data/local/tmp/gsi_bin/resetprop"
+        chmod 755 "$NEWROOT/data/local/tmp/gsi_bin/resetprop"
+        break
+    fi
+done
+for helper in zygote_exec binder_bridge lazy_services.txt noop_true fix_app_dirs.sh ensure_app_storage.sh; do
+    if [ -f "$BIN_DIR/$helper" ]; then
+        rm -f "$NEWROOT/data/local/tmp/gsi_bin/$helper"
+        cp -f "$BIN_DIR/$helper" "$NEWROOT/data/local/tmp/gsi_bin/$helper"
+        chmod 755 "$NEWROOT/data/local/tmp/gsi_bin/$helper"
+    fi
+done
+
+# ЖЁСТКАЯ ЗАЩИТА РАЗДЕЛОВ ХОСТА И СОКЕТОВ:
+# 1) Перекрываем /dev/block и /dev/bsg пустым read-only tmpfs (гость не видит misc, userdata, dm-*, UFS)
+mkdir -p "$NEWROOT/dev/block"
+"$BB" mount -t tmpfs -o mode=555,ro tmpfs "$NEWROOT/dev/block"
+if [ -d "$NEWROOT/dev/bsg" ]; then
+    "$BB" mount -t tmpfs -o mode=555,ro tmpfs "$NEWROOT/dev/bsg" 2>/dev/null || true
+fi
+
+# 2) Маскируем сырые блочные/UFS/watchdog-устройства напрямую в /dev/ через /dev/null
+for rawdev in "$NEWROOT"/dev/sg* "$NEWROOT"/dev/watchdog* "$NEWROOT"/dev/mem "$NEWROOT"/dev/kmem \
+              "$NEWROOT"/dev/mtd* "$NEWROOT"/dev/sd[a-z]* "$NEWROOT"/dev/dm-* "$NEWROOT"/dev/loop*; do
+    [ -e "$rawdev" ] && [ ! -d "$rawdev" ] || continue
+    "$BB" mount --bind /dev/null "$rawdev" 2>/dev/null || true
+done
+
+# 3) Приватный /dev/socket tmpfs со строгим белым списком безопасных сокетов хоста:
+# полностью отрезаем хостовые /dev/socket/uncrypt, vold, cryptd, installd, recovery, otapreopt!
+mkdir -p "$NEWROOT/dev/socket"
+"$BB" mount -t tmpfs -o mode=755 tmpfs "$NEWROOT/dev/socket"
+SOCK_ALLOWED=0
+for sname in logd logdr logdw dnsproxyd fwmarkd mdns property_service \
+             tombstoned_crash tombstoned_java_trace tombstoned_intercept; do
+    if [ -S "/dev/socket/$sname" ]; then
+        touch "$NEWROOT/dev/socket/$sname"
+        if "$BB" mount --bind "/dev/socket/$sname" "$NEWROOT/dev/socket/$sname" 2>/dev/null; then
+            SOCK_ALLOWED=$((SOCK_ALLOWED + 1))
+        fi
+    fi
+done
+log "OK [БЕЗОПАСНОСТЬ]: /dev/block (RO пуст), сырые /dev/sg*|watchdog* скрыты, /dev/socket изолирован (белый список: $SOCK_ALLOWED сокетов)."
+
+# 4) Маскируем /system/bin/uncrypt заглушкой noop_true (защита от записи команд сброса)
+if [ -f "$NEWROOT/system/bin/uncrypt" ] && [ -x "$BIN_DIR/noop_true" ]; then
+    "$BB" mount --bind "$BIN_DIR/noop_true" "$NEWROOT/system/bin/uncrypt" 2>/dev/null || true
+fi
+
+# Выполняем pivot_root в новый корень гостя
+log "Выполнение pivot_root в новый корень..."
+cd "$NEWROOT"
+if ! "$BB" pivot_root . postinstall; then
+    log "Резервный путь: bind-монтирование корня на себя перед pivot_root..."
+    "$BB" mount --bind . .
+    "$BB" pivot_root . postinstall
+fi
+
+# Переключаем busybox, PATH и базовые переменные Android внутрь нового корня
+# (нужно ДО запуска гостевых installd, artd, keystore2, gatekeeperd и vold!)
+BB="/data/local/tmp/gsi_bin/busybox"
+export PATH="/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/data/local/tmp/gsi_bin"
+export ANDROID_ROOT="/system"
+export ANDROID_DATA="/data"
+export ANDROID_STORAGE="/storage"
+export ANDROID_ART_ROOT="/apex/com.android.art"
+export ANDROID_I18N_ROOT="/apex/com.android.i18n"
+export ANDROID_TZDATA_ROOT="/apex/com.android.tzdata"
+export ANDROID_ASSETS="/system/app"
+export EXTERNAL_STORAGE="/sdcard"
+
+# Монтируем /proc внутри гостя
+"$BB" mount -t proc proc /proc
+
+# С этого момента пишем лог прямо в гостевой /data/local/tmp/gsi_inner.log (на хосте это guest_data/local/tmp/gsi_inner.log)
+exec >> "$INNER_LOG" 2>&1
+log "=== pivot_root выполнен успешно, /proc смонтирован ==="
+log "Проверка APEX-каталогов после pivot: system=$(ls /system/apex 2>/dev/null | wc -l), system_ext=$(ls /system_ext/apex 2>/dev/null | wc -l), product=$(ls /product/apex 2>/dev/null | wc -l)"
+
+# Отмонтируем старый хостовый корень в режиме строгой изоляции (гость не видит /postinstall/data)
+"$BB" umount -l /postinstall 2>/dev/null || true
+
+# ПРОВЕРКА ИЗОЛЯЦИИ №1: /dev/block ОБЯЗАН быть полностью пустым, а опасные хостовые сокеты отсутствовать!
+if [ -n "$(ls -A /dev/block 2>/dev/null || true)" ]; then
+    log "ФАТАЛЬНО [БЕЗОПАСНОСТЬ]: /dev/block не пуст! Аварийная остановка запуска для защиты хоста."
+    exit 1
+fi
+for bad_sock in uncrypt vold cryptd installd recovery otapreopt; do
+    if [ -e "/dev/socket/$bad_sock" ]; then
+        log "ФАТАЛЬНО [БЕЗОПАСНОСТЬ]: обнаружен хостовый сокет /dev/socket/$bad_sock! Аварийная остановка."
+        exit 1
+    fi
+done
+log "OK [БЕЗОПАСНОСТЬ]: /dev/block пуст, опасные сокеты хоста отсутствуют, /cache и /metadata изолированы."
+
+# ПРОВЕРКА ИЗОЛЯЦИИ №2 (ОБЯЗАТЕЛЬНАЯ, БЕЗ ОТКАТА НА ОБЩИЙ BINDER ХОСТА!):
+# Поднимаем собственный приватный экземпляр binderfs + binder_bridge + гостевой servicemanager.
+# Хостовые vold, installd, artd, keystore2, gatekeeperd, weaver, recovery физически недоступны гостю!
+log "Настройка обязательного приватного binderfs и binder_bridge..."
+BINDER_PRIV="/data/local/tmp/gsi_binderfs"
+BRIDGE_BIN="/data/local/tmp/gsi_bin/binder_bridge"
+BRIDGE_READY="/data/local/tmp/gsi_bridge_ready"
+LAZY_FILE="/data/local/tmp/gsi_bin/lazy_services.txt"
+
+if [ ! -x "$BRIDGE_BIN" ]; then
+    log "ФАТАЛЬНО [БЕЗОПАСНОСТЬ]: $BRIDGE_BIN отсутствует! Запуск без изоляции binder ЗАПРЕЩЁН."
+    exit 1
+fi
+
+mkdir -p "$BINDER_PRIV"
+rm -f "$BRIDGE_READY"
+if ! "$BB" mount -t binder binder "$BINDER_PRIV" 2>/dev/null; then
+    log "ФАТАЛЬНО [БЕЗОПАСНОСТЬ]: ядро отклонило mount -t binder (приватный binderfs)! Отмена запуска."
+    exit 1
+fi
+chmod 666 "$BINDER_PRIV/binder" "$BINDER_PRIV/hwbinder" "$BINDER_PRIV/vndbinder" 2>/dev/null || true
+
+# Запускаем binder_bridge ДО перекрытия /dev/binderfs/*, чтобы мост открыл HOST binder и GUEST $BINDER_PRIV/binder
+HOST_BINDER="/dev/binderfs/binder"
+[ -e "$HOST_BINDER" ] || HOST_BINDER="/dev/binder"
+if [ -f "$LAZY_FILE" ]; then
+    "$BRIDGE_BIN" "$HOST_BINDER" "$BINDER_PRIV/binder" "$BRIDGE_READY" "$LAZY_FILE" > /data/local/tmp/gsi_bridge.log 2>&1 &
+else
+    "$BRIDGE_BIN" "$HOST_BINDER" "$BINDER_PRIV/binder" "$BRIDGE_READY" > /data/local/tmp/gsi_bridge.log 2>&1 &
+fi
+BRIDGE_PID="$!"
+echo "$BRIDGE_PID" > /data/local/tmp/gsi_bridge.pid
+sleep 1
+
+# Перекрываем системный binder и hwbinder нашим приватным binderfs.
+# ВАЖНО: /dev/binderfs/vndbinder ОСТАВЛЯЕМ ХОСТОВЫМ, т.к. на RMX5101 там работают исключительно
+# аппаратные vendor HAL Qualcomm (display.qservice, PeripheralManager, INwMgr, GNSS) без опасных сервисов!
+for bdev in binder hwbinder; do
+    if [ -e "$BINDER_PRIV/$bdev" ] && [ -e "/dev/binderfs/$bdev" ]; then
+        "$BB" mount --bind "$BINDER_PRIV/$bdev" "/dev/binderfs/$bdev"
+    fi
+    if [ -e "$BINDER_PRIV/$bdev" ] && [ -e "/dev/$bdev" ] && [ ! -L "/dev/$bdev" ]; then
+        "$BB" mount --bind "$BINDER_PRIV/$bdev" "/dev/$bdev" 2>/dev/null || true
+    fi
+done
+
+# Запускаем собственные менеджеры сервисов гостя на приватном binder/hwbinder
+/system/bin/servicemanager > /data/local/tmp/gsi_sm.log 2>&1 &
+SM_PID="$!"
+echo "$SM_PID" > /data/local/tmp/gsi_sm.pid
+
+if [ -x /system/bin/hwservicemanager ]; then
+    /system/bin/hwservicemanager > /data/local/tmp/gsi_hwsm.log 2>&1 &
+    echo "$!" > /data/local/tmp/gsi_hwsm.pid
+fi
+
+# Ждём готовности binder_bridge (до 30 секунд). Без него — ЖЁСТКИЙ ОТКАЗ запуска!
+bi=0
+while [ ! -f "$BRIDGE_READY" ] && kill -0 "$BRIDGE_PID" 2>/dev/null && [ "$bi" -lt 60 ]; do
+    sleep 1
+    bi=$((bi + 1))
+done
+
+if [ ! -f "$BRIDGE_READY" ]; then
+    log "ФАТАЛЬНО [БЕЗОПАСНОСТЬ]: binder_bridge не вышел на готовность (см. /data/local/tmp/gsi_bridge.log)!"
+    log "Откат на общий binder хоста ЗАПРЕЩЁН. Завершаем контейнер без запуска zygote."
+    kill -9 "$BRIDGE_PID" "$SM_PID" 2>/dev/null || true
+    exit 1
+fi
+log "OK [БЕЗОПАСНОСТЬ]: приватный binderfs + binder_bridge активны ($(grep 'sync:' /data/local/tmp/gsi_bridge.log 2>/dev/null | tail -n 1 || echo ready))."
+
+# Настройка /data_mirror и /data/data для изоляции процессов Zygote
+log "Настройка /data_mirror и /data/data..."
+mkdir -p /data/user/0 /data/user_de/0 /data/data /data/misc/profiles/cur /data/misc/profiles/ref
+"$BB" mount --bind /data/user/0 /data/data 2>/dev/null || true
+"$BB" mount -t tmpfs tmpfs /data_mirror 2>/dev/null || true
+mkdir -p /data_mirror/data_de/null/0 /data_mirror/data_ce/null/0 /data_mirror/cur_profiles /data_mirror/ref_profiles
+chmod -R 777 /data_mirror
+"$BB" mount --bind /data/user_de/0 /data_mirror/data_de/null/0 2>/dev/null || true
+"$BB" mount --bind /data/user/0 /data_mirror/data_ce/null/0 2>/dev/null || true
+"$BB" mount --bind /data/misc/profiles/cur /data_mirror/cur_profiles 2>/dev/null || true
+"$BB" mount --bind /data/misc/profiles/ref /data_mirror/ref_profiles 2>/dev/null || true
+
+# Настройка эмулируемого хранилища /storage/emulated/0 и /mnt/{user,installer,androidwritable}
+log "Настройка /storage/emulated/0 и /mnt/user..."
+mkdir -p /data/media/0/Android /data/media/0/Download /data/media/0/DCIM /data/media/0/Documents /data/media/0/Pictures/Screenshots
+chown -R 1023:1023 /data/media 2>/dev/null || true
+chmod -R 775 /data/media 2>/dev/null || true
+
+"$BB" mount -t tmpfs tmpfs /storage 2>/dev/null || true
+mkdir -p /storage/emulated/0 /storage/self
+"$BB" mount --bind /data/media/0 /storage/emulated/0 2>/dev/null || true
+ln -sf /storage/emulated/0 /storage/self/primary 2>/dev/null || true
+
+# Канал возврата для гостевого приложения Back to ColorOS (без root внутри гостя!)
+rm -rf /data/local/tmp/gsi_return
+mkdir -p /data/local/tmp/gsi_return
+chmod 777 /data/local/tmp/gsi_return 2>/dev/null || true
+
+"$BB" mount -t tmpfs tmpfs /mnt 2>/dev/null || true
+mkdir -p /mnt/user/0/emulated /mnt/installer /mnt/androidwritable
+"$BB" mount --bind /data/media/0 /mnt/user/0/emulated 2>/dev/null || true
+if "$BB" mount --make-shared /mnt 2>/dev/null; then
+    for mdir in installer androidwritable; do
+        "$BB" mount --bind /mnt/user "/mnt/$mdir" 2>/dev/null && "$BB" mount --make-slave "/mnt/$mdir" 2>/dev/null || true
+    done
+fi
+
+# Инициализация aconfig-хранилища флагов (требуется в Android 15/16/17 для прав и фич фреймворка)
+mkdir -p /metadata/aconfig/flags /metadata/aconfig/maps /metadata/aconfig/boot
+chown 0:1000 /metadata/aconfig /metadata/aconfig/flags /metadata/aconfig/maps /metadata/aconfig/boot 2>/dev/null || true
+chmod 775 /metadata/aconfig /metadata/aconfig/maps /metadata/aconfig/boot 2>/dev/null || true
+chmod 770 /metadata/aconfig/flags 2>/dev/null || true
+if [ -x /system/bin/aconfigd-system ]; then
+    log "Инициализация aconfigd-system platform-init..."
+    if timeout 20 /system/bin/aconfigd-system platform-init > /data/local/tmp/gsi_aconfigd.log 2>&1; then
+        chown -R 1000:1000 /metadata/aconfig/flags /metadata/aconfig/maps /metadata/aconfig/boot 2>/dev/null || true
+        log "OK: aconfigd-system готов."
+    else
+        log "ПРЕДУПРЕЖДЕНИЕ: aconfigd-system вернул ошибку (не фатально)."
+    fi
+fi
+
+# Запуск собственных изолированных демонов безопасности и хранилища гостя (работают строго внутри guest_data!)
+mkdir -p \
+    /data/misc/installd \
+    /data/misc/keystore \
+    /data/misc/gatekeeper \
+    /data/misc/credstore \
+    /data/misc/vold \
+    /data/misc/apexdata \
+    /data/misc/profiles/cur/0 \
+    /data/misc/profiles/ref \
+    /data/dalvik-cache/arm64 \
+    /data/app /data/app-private /data/app-ephemeral /data/app-asec /data/app-lib /data/app-staging \
+    /data/incremental /data/preloads /data/system /data/system/theme /data/system/theme_magic \
+    /data/system_ce/0 /data/system_de/0 /data/miui /data/misc/miui /data/bbkcore /data/vcode /data/misc/vivo \
+    /data/flyme /data/misc/flyme /data/misc/nothing \
+    /data/misc_ce/0 /data/misc_de/0 /data/vendor_ce/0 /data/vendor_de/0 \
+    /data/user/0 /data/user_de/0 /data/anr /data/tombstones
+chmod 700 /data/misc/keystore /data/misc/gatekeeper /data/misc/credstore /data/misc/installd 2>/dev/null || true
+chmod 771 /data/app /data/dalvik-cache /data/dalvik-cache/arm64 /data/system /data/anr 2>/dev/null || true
+chown 1000:1000 /data/anr /data/system /data/system_ce/0 /data/system_de/0 2>/dev/null || true
+if [ -x /system/bin/keystore2 ]; then
+    /system/bin/keystore2 /data/misc/keystore > /data/local/tmp/gsi_keystore2.log 2>&1 &
+    echo "$!" > /data/local/tmp/gsi_keystore2.pid
+    log "Гостевой keystore2 PID=$!"
+fi
+if [ -x /system/bin/gatekeeperd ]; then
+    /system/bin/gatekeeperd /data/misc/gatekeeper > /data/local/tmp/gsi_gatekeeperd.log 2>&1 &
+    echo "$!" > /data/local/tmp/gsi_gatekeeperd.pid
+    log "Гостевой gatekeeperd PID=$!"
+fi
+if [ -x /system/bin/credstore ]; then
+    /system/bin/credstore /data/misc/credstore > /data/local/tmp/gsi_credstore.log 2>&1 &
+    echo "$!" > /data/local/tmp/gsi_credstore.pid
+    log "Гостевой credstore PID=$!"
+fi
+
+# Собственный гостевой installd и artd (хостовые заблокированы в binder_bridge — хост /data в 100% безопасности!)
+if [ -x /system/bin/installd ]; then
+    /system/bin/installd > /data/local/tmp/gsi_installd.log 2>&1 &
+    echo "$!" > /data/local/tmp/gsi_installd.pid
+    log "Гостевой installd PID=$!"
+fi
+if [ -x /apex/com.android.art/bin/artd ]; then
+    /apex/com.android.art/bin/artd > /data/local/tmp/gsi_artd.log 2>&1 &
+    echo "$!" > /data/local/tmp/gsi_artd.pid
+    log "Гостевой artd PID=$!"
+fi
+sleep 1
+
+# Запуск гостевого SurfaceFlinger с жёстким перенаправлением вывода в /dev/null (защита /data от переполнения)
+if [ -x /system/bin/surfaceflinger ]; then
+    log "Запуск гостевого /system/bin/surfaceflinger (вывод -> /dev/null)..."
+    /system/bin/surfaceflinger > /dev/null 2>&1 &
+    echo "$!" > /data/local/tmp/gsi_sf.pid
+    log "Гостевой SurfaceFlinger PID=$!"
+    sleep 2
+fi
+
+# Запуск гостевой загрузочной анимации (чтобы сразу видеть старт GSI вместо лого ColorOS)
+if [ -x /system/bin/bootanimation ]; then
+    setprop service.bootanim.exit 0 2>/dev/null || true
+    /system/bin/bootanimation > /data/local/tmp/gsi_bootanim.log 2>&1 &
+    log "Гостевой bootanimation PID=$!"
+    sleep 1
+fi
+
+# Запуск гостевых vold, wificond и idmap2d
+if [ -x /system/bin/vold ]; then
+    /system/bin/vold \
+        --blkid_context=u:r:blkid:s0 \
+        --blkid_untrusted_context=u:r:blkid_untrusted:s0 \
+        --fsck_context=u:r:fsck:s0 \
+        --fsck_untrusted_context=u:r:fsck_untrusted:s0 \
+        > /data/local/tmp/gsi_vold.log 2>&1 &
+    echo "$!" > /data/local/tmp/gsi_vold.pid
+    log "Гостевой vold PID=$!"
+    sleep 1
+fi
+
+if [ -x /system/bin/wificond ]; then
+    /system/bin/wificond > /data/local/tmp/gsi_wificond.log 2>&1 &
+    echo "$!" > /data/local/tmp/gsi_wificond.pid
+    log "Гостевой wificond PID=$!"
+fi
+
+if [ -x /system/bin/idmap2d ]; then
+    /system/bin/idmap2d > /data/local/tmp/gsi_idmap2d.log 2>&1 &
+    echo "$!" > /data/local/tmp/gsi_idmap2d.pid
+    log "Гостевой idmap2d PID=$!"
+fi
+
+# Вычисление гостевого BOOTCLASSPATH и SYSTEMSERVERCLASSPATH (чтобы не наследовать Oplus-джарники от хоста!)
+log "Вычисление гостевого BOOTCLASSPATH / SYSTEMSERVERCLASSPATH..."
+BOOTCLASSPATH=""
+SYSTEMSERVERCLASSPATH=""
+STANDALONE_SYSTEMSERVER_JARS=""
+DEX2OATBOOTCLASSPATH=""
+
+CP_FILE="/data/local/tmp/gsi_classpath.rc"
+rm -f "$CP_FILE" 2>/dev/null || true
+if [ -x /apex/com.android.sdkext/bin/derive_classpath ]; then
+    /apex/com.android.sdkext/bin/derive_classpath "$CP_FILE" 2>&1 || true
+fi
+
+if [ -s "$CP_FILE" ] && grep -q '^export BOOTCLASSPATH ' "$CP_FILE" 2>/dev/null; then
+    # Преобразуем строки формата "export KEY VALUE" в shell-присваивания
+    while read -r kw key val; do
+        if [ "$kw" = "export" ] && [ -n "$key" ] && [ -n "$val" ]; then
+            export "$key=$val"
+        fi
+    done < "$CP_FILE"
+    log "OK: classpath загружен через derive_classpath (BOOTCLASSPATH=${#BOOTCLASSPATH} байт, SYSTEMSERVER=${#SYSTEMSERVERCLASSPATH} байт)."
+elif [ -r /system/etc/init/hw/init.environ.rc ] || [ -r /init.environ.rc ]; then
+    ENV_RC="/system/etc/init/hw/init.environ.rc"
+    [ -r "$ENV_RC" ] || ENV_RC="/init.environ.rc"
+    while read -r kw key val; do
+        if [ "$kw" = "export" ] && [ -n "$key" ] && [ -n "$val" ]; then
+            export "$key=$val"
+        fi
+    done < "$ENV_RC"
+    log "OK: classpath загружен из $ENV_RC (BOOTCLASSPATH=${#BOOTCLASSPATH} байт)."
+else
+    log "ПРЕДУПРЕЖДЕНИЕ: derive_classpath и init.environ.rc не найдены!"
+fi
+
+# Проверка и защита media_profiles XML (иначе libmedia.so в MediaProfiles.cpp роняет zygote64 через CHECK(fopen))
+log "Проверка читаемости MediaProfiles XML..."
+MP_PROP="$(getprop media.settings.xml 2>/dev/null | tr -d '\r\n' || true)"
+MP_VALID=""
+for mp_cand in \
+    "$MP_PROP" \
+    /odm/etc/media_profiles_V1_0.xml \
+    /vendor/etc/media_profiles_V1_0.xml \
+    /my_product/etc/media_profiles_V1_0.xml \
+    /vendor/etc/media_profiles.xml \
+    /system/etc/media_profiles.xml; do
+    if [ -n "$mp_cand" ] && [ -r "$mp_cand" ] && head -c 16 "$mp_cand" >/dev/null 2>&1; then
+        MP_VALID="$mp_cand"
+        break
+    fi
+done
+
+if [ -z "$MP_VALID" ]; then
+    MP_FALLBACK="/data/local/tmp/gsi_media_profiles.xml"
+    cat > "$MP_FALLBACK" <<'MPXML'
+<?xml version="1.0" encoding="utf-8"?>
+<MediaSettings>
+    <CamcorderProfiles cameraId="0">
+        <EncoderProfile quality="720p" fileFormat="mp4" duration="60">
+            <Video codec="h264" bitRate="8000000" width="1280" height="720" frameRate="30" />
+            <Audio codec="aac" bitRate="128000" sampleRate="48000" channels="2" />
+        </EncoderProfile>
+        <EncoderProfile quality="low" fileFormat="mp4" duration="60">
+            <Video codec="h264" bitRate="2000000" width="640" height="480" frameRate="30" />
+            <Audio codec="aac" bitRate="96000" sampleRate="44100" channels="1" />
+        </EncoderProfile>
+        <EncoderProfile quality="high" fileFormat="mp4" duration="60">
+            <Video codec="h264" bitRate="16000000" width="1920" height="1080" frameRate="30" />
+            <Audio codec="aac" bitRate="128000" sampleRate="48000" channels="2" />
+        </EncoderProfile>
+        <ImageEncoding quality="90" />
+        <ImageEncoding quality="80" />
+        <ImageEncoding quality="70" />
+        <ImageDecoding memCap="20000000" />
+    </CamcorderProfiles>
+    <EncoderOutputFileFormat name="3gp" />
+    <EncoderOutputFileFormat name="mp4" />
+    <VideoEncoderCap name="h264" enabled="true" minBitRate="64000" maxBitRate="40000000" minFrameWidth="176" maxFrameWidth="3840" minFrameHeight="144" maxFrameHeight="2160" minFrameRate="1" maxFrameRate="60" />
+    <AudioEncoderCap name="aac" enabled="true" minBitRate="8000" maxBitRate="512000" minSampleRate="8000" maxSampleRate="48000" minChannels="1" maxChannels="2" />
+    <VideoDecoderCap name="wmv" enabled="false" />
+    <AudioDecoderCap name="wma" enabled="false" />
+</MediaSettings>
+MPXML
+    chmod 644 "$MP_FALLBACK"
+    MP_VALID="$MP_FALLBACK"
+    log "ВНИМАНИЕ: штатный media_profiles XML недоступен, создан резервный $MP_VALID."
+else
+    log "OK: MediaProfiles XML читается -> $MP_VALID (prop media.settings.xml='${MP_PROP:-пусто}')."
+fi
+
+if [ "$MP_PROP" != "$MP_VALID" ]; then
+    if [ -x /data/local/tmp/gsi_bin/resetprop ]; then
+        /data/local/tmp/gsi_bin/resetprop -n media.settings.xml "$MP_VALID" 2>/dev/null || \
+            /data/local/tmp/gsi_bin/resetprop media.settings.xml "$MP_VALID" 2>/dev/null || true
+    else
+        setprop media.settings.xml "$MP_VALID" 2>/dev/null || true
+    fi
+    log "Установлено media.settings.xml=$MP_VALID (в памяти)."
+fi
+
+# Удаление устаревших сокетов zygote/usap перед запуском гостевого zygote_exec
+log "Очистка устаревших сокетов /dev/socket/zygote и usap_pool_primary..."
+rm -f /dev/socket/zygote /dev/socket/usap_pool_primary 2>/dev/null || true
+
+# Запуск быстрого исправления прав каталогов приложений (в фоне, чтобы не задерживать старт zygote64)
+if [ -x /data/local/tmp/gsi_bin/fix_app_dirs.sh ]; then
+    log "Запуск fix_app_dirs.sh в фоне..."
+    /data/local/tmp/gsi_bin/fix_app_dirs.sh >/dev/null 2>&1 &
+fi
+
+if [ -x /data/local/tmp/gsi_bin/ensure_app_storage.sh ]; then
+    log "Запуск фонового ensure_app_storage.sh (интервал 15 с)..."
+    /data/local/tmp/gsi_bin/ensure_app_storage.sh >/dev/null 2>&1 &
+fi
+
+# Запуск гостевого zygote и system_server через нативный статический загрузчик zygote_exec
+ZYGOTE_LOADER="/data/local/tmp/gsi_bin/zygote_exec"
+if [ ! -x "$ZYGOTE_LOADER" ]; then
+    log "ОШИБКА: нативный загрузчик $ZYGOTE_LOADER не найден или не исполняем."
+    exit 1
+fi
+
+log "Запуск гостевого zygote + system_server через $ZYGOTE_LOADER..."
+echo "$$" > /data/local/tmp/gsi_container.pid
+exec "$ZYGOTE_LOADER"

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Realme GSI Switcher</string>
+    <string name="subtitle">RMX5101 · ColorOS 17 · Изолированный контейнер</string>
+    <string name="btn_diag">Диагностика</string>
+    <string name="btn_pick">Свой файл / URL</string>
+    <string name="btn_prepare">Подготовить</string>
+    <string name="btn_switch">▶ Запустить GSI</string>
+    <string name="btn_return">Безопасный выход</string>
+    <string name="btn_refresh">↻ Обновить</string>
+    <string name="btn_export_logs">Экспорт логов</string>
+    <string name="btn_wipe_guest">Сброс гостя</string>
+    <string name="btn_cancel_dl">✕ Отмена</string>
+    <string name="btn_open_catalog">📦 Открыть каталог образов (18 GSI)</string>
+    <string name="stage_storage_loading">💾 Хранилище GSI: подсчёт...</string>
+    <string name="no_img_selected">Образ не выбран — выберите оболочку ниже</string>
+</resources>
