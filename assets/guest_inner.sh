@@ -57,26 +57,36 @@ if [ -z "$HOST_OS_NAME" ]; then
     _mfr="$(getprop ro.product.manufacturer 2>/dev/null | tr -d '\r\n' | tr 'A-Z' 'a-z' || true)"
     _brand="$(getprop ro.product.brand 2>/dev/null | tr -d '\r\n' | tr 'A-Z' 'a-z' || true)"
     _model="$(getprop ro.product.model 2>/dev/null | tr -d '\r\n' || true)"
+    _model_low="$(printf '%s' "$_model" | tr 'A-Z' 'a-z')"
     _os="Android"
-    if [ "$_brand" = "oneplus" ] || [ "$_mfr" = "oneplus" ]; then
-        _os="OxygenOS"
-    elif [ -n "$_oplus" ] || [ "$_brand" = "realme" ] || [ "$_mfr" = "realme" ] || [ "$_brand" = "oppo" ] || [ "$_mfr" = "oppo" ] || [ "$_model" = "RMX5101" ]; then
-        _os="ColorOS"
-    elif [ -n "$_mios" ]; then
-        _os="HyperOS"
-    elif [ -n "$_miui" ] || [ "$_brand" = "xiaomi" ] || [ "$_brand" = "redmi" ] || [ "$_brand" = "poco" ] || [ "$_mfr" = "xiaomi" ]; then
-        case "$_miui" in
-            V816*|OS*) _os="HyperOS" ;;
-            *) _os="MIUI" ;;
+    case "$_model_low" in
+        rmx*) _os="ColorOS" ;;
+    esac
+    if [ "$_os" = "Android" ]; then
+        case "$_brand:$_mfr" in
+            *realme*|*oppo*) _os="ColorOS" ;;
+            *oneplus*) _os="OxygenOS" ;;
+            *)
+                if [ -n "$_oplus" ]; then
+                    _os="ColorOS"
+                elif [ -n "$_mios" ]; then
+                    _os="HyperOS"
+                elif [ -n "$_miui" ] || [ "$_brand" = "xiaomi" ] || [ "$_brand" = "redmi" ] || [ "$_brand" = "poco" ] || [ "$_mfr" = "xiaomi" ]; then
+                    case "$_miui" in
+                        V816*|OS*) _os="HyperOS" ;;
+                        *) _os="MIUI" ;;
+                    esac
+                elif [ -n "$_vivo" ] || [ "$_brand" = "vivo" ] || [ "$_brand" = "iqoo" ] || [ "$_mfr" = "vivo" ]; then
+                    _os="OriginOS"
+                elif [ "$_brand" = "nothing" ] || [ "$_mfr" = "nothing" ]; then
+                    _os="Nothing OS"
+                elif [ "$_brand" = "google" ] || [ "$_mfr" = "google" ]; then
+                    _os="Pixel Android"
+                elif [ "$_brand" = "motorola" ] || [ "$_mfr" = "motorola" ]; then
+                    _os="HelloUI"
+                fi
+                ;;
         esac
-    elif [ -n "$_vivo" ] || [ "$_brand" = "vivo" ] || [ "$_brand" = "iqoo" ] || [ "$_mfr" = "vivo" ]; then
-        _os="OriginOS"
-    elif [ "$_brand" = "nothing" ] || [ "$_mfr" = "nothing" ]; then
-        _os="Nothing OS"
-    elif [ "$_brand" = "google" ] || [ "$_mfr" = "google" ]; then
-        _os="Pixel Android"
-    elif [ "$_brand" = "motorola" ] || [ "$_mfr" = "motorola" ]; then
-        _os="HelloUI"
     fi
     HOST_OS_NAME="${_os}${_rel:+ ${_rel}}"
 fi
@@ -547,7 +557,8 @@ for helper in zygote_exec binder_bridge lazy_services.txt noop_true fix_app_dirs
 done
 
 # ЖЁСТКАЯ ЗАЩИТА РАЗДЕЛОВ ХОСТА И СОКЕТОВ:
-# 1) Перекрываем /dev/block и /dev/bsg пустым read-only tmpfs (гость не видит misc, userdata, dm-*, UFS)
+# 1) Перекрываем /dev/block и /dev/bsg полностью пустым read-only tmpfs (гость не видит misc, userdata, dm-*, UFS;
+#    ro.frp.pst очищается в памяти через resetprop -n в switch_to_gsi.sh, чтобы PersistentDataBlockService был безопасно пропущен)
 mkdir -p "$NEWROOT/dev/block"
 "$BB" mount -t tmpfs -o mode=555,ro tmpfs "$NEWROOT/dev/block"
 if [ -d "$NEWROOT/dev/bsg" ]; then
@@ -615,9 +626,15 @@ log "Проверка APEX-каталогов после pivot: system=$(ls /sys
 # Отмонтируем старый хостовый корень в режиме строгой изоляции (гость не видит /postinstall/data)
 "$BB" umount -l /postinstall 2>/dev/null || true
 
-# ПРОВЕРКА ИЗОЛЯЦИИ №1: /dev/block ОБЯЗАН быть полностью пустым, а опасные хостовые сокеты отсутствовать!
-if [ -n "$(ls -A /dev/block 2>/dev/null || true)" ]; then
-    log "ФАТАЛЬНО [БЕЗОПАСНОСТЬ]: /dev/block не пуст! Аварийная остановка запуска для защиты хоста."
+# ПРОВЕРКА ИЗОЛЯЦИИ №1: /dev/block ОБЯЗАН существовать и быть полностью пустым (0 узлов внутри),
+# а опасные хостовые сокеты отсутствовать!
+if ! "$BB" find /dev/block -maxdepth 0 >/dev/null 2>&1; then
+    log "ФАТАЛЬНО [БЕЗОПАСНОСТЬ]: /dev/block недоступен для проверки! Аварийная остановка запуска."
+    exit 1
+fi
+DEV_BLOCK_ENTRIES="$("$BB" find /dev/block -mindepth 1 2>/dev/null || true)"
+if [ -n "$DEV_BLOCK_ENTRIES" ]; then
+    log "ФАТАЛЬНО [БЕЗОПАСНОСТЬ]: /dev/block не пуст ($DEV_BLOCK_ENTRIES)! Аварийная остановка запуска для защиты хоста."
     exit 1
 fi
 for bad_sock in uncrypt vold cryptd installd recovery otapreopt; do

@@ -78,6 +78,19 @@ public final class RomPickerDialog {
             return localImage != null ? RomCatalog.prettyNameForImage(localImage.fileName) : "";
         }
 
+        int accentColor() {
+            if (preset == null) {
+                return Color.parseColor("#F59E0B");
+            }
+            if (preset.category == RomCatalog.CAT_A17) {
+                return Color.parseColor("#38BDF8");
+            }
+            if (preset.category == RomCatalog.CAT_OEM) {
+                return Color.parseColor("#A855F7");
+            }
+            return Color.parseColor("#10B981");
+        }
+
         String buildSearchHaystack() {
             StringBuilder sb = new StringBuilder();
             if (preset != null) {
@@ -129,11 +142,11 @@ public final class RomPickerDialog {
 
         Window win = dialog.getWindow();
         if (win != null) {
-            int darkBg = Color.parseColor("#0B0E14");
+            int darkBg = Color.parseColor("#05070C");
             win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
             win.setBackgroundDrawable(new ColorDrawable(darkBg));
             win.setStatusBarColor(darkBg);
-            win.setNavigationBarColor(darkBg);
+            win.setNavigationBarColor(Color.parseColor("#090D16"));
             win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
             WindowInsetsController insetsController = win.getInsetsController();
             if (insetsController != null) {
@@ -682,6 +695,9 @@ public final class RomPickerDialog {
             RomItem item = items.get(position);
             vh.root.setBackgroundResource(
                     item.isSelected ? R.drawable.item_card_selected_bg : R.drawable.item_card_bg);
+            if (vh.viewAccent != null) {
+                vh.viewAccent.setBackgroundColor(item.accentColor());
+            }
 
             vh.txtTitle.setText(item.displayTitle());
 
@@ -742,6 +758,7 @@ public final class RomPickerDialog {
 
     private static final class ViewHolder {
         final View root;
+        final View viewAccent;
         final TextView txtTitle;
         final TextView txtStatus;
         final TextView txtDesc;
@@ -752,6 +769,7 @@ public final class RomPickerDialog {
 
         ViewHolder(View v) {
             this.root = v.findViewById(R.id.romCardRoot);
+            this.viewAccent = v.findViewById(R.id.viewRomAccent);
             this.txtTitle = v.findViewById(R.id.txtRomTitle);
             this.txtStatus = v.findViewById(R.id.txtRomStatus);
             this.txtDesc = v.findViewById(R.id.txtRomDesc);

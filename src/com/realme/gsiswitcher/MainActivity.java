@@ -2,27 +2,35 @@ package com.realme.gsiswitcher;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.Dialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.res.AssetManager;
+import android.content.res.ColorStateList;
 import android.database.Cursor;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.StatFs;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.view.View;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
@@ -44,13 +52,18 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Приложение управления изолированным userspace-контейнером GSI на realme 15 Pro 5G (ColorOS 17).
- * Чистая Java (без AndroidX/Gradle), современный карточный интерфейс в стиле OneOS,
- * каталог оболочек RomCatalog/RomPickerDialog, контроль хранилища и безопасные утилиты gsi_tools.sh.
+ * ColorGSI (Realme GSI Switcher) — управление изолированным userspace-контейнером GSI.
+ * Чистая Java 11 (без AndroidX/Gradle/Kotlin), флагманский 4-вкладочный OLED-интерфейс,
+ * встроенный каталог оболочек RomCatalogController, контроль хранилища и безопасные утилиты gsi_tools.sh.
  */
 public class MainActivity extends Activity {
 
     private static final int REQ_PICK_IMG = 1001;
+    private static final int TAB_HOME = 0;
+    private static final int TAB_CATALOG = 1;
+    private static final int TAB_TOOLS = 2;
+    private static final int TAB_CONSOLE = 3;
+
     private static final String STAGE_SCRIPTS = "/data/local/tmp/gsi_stage/scripts";
     private static final String STAGE_IMAGES = "/data/local/tmp/gsi_stage/images";
     private static final String STAGE_FLAGS = "/data/local/tmp/gsi_stage/flags";
@@ -74,37 +87,67 @@ public class MainActivity extends Activity {
         "BackToColorOS.apk"
     };
 
+    // Вкладки и нижняя навигация
+    private View tabHome;
+    private View tabCatalog;
+    private View tabTools;
+    private View tabConsole;
+
+    private View navHome;
+    private View navCatalog;
+    private View navTools;
+    private View navConsole;
+
+    private ImageView iconNavHome;
+    private ImageView iconNavCatalog;
+    private ImageView iconNavTools;
+    private ImageView iconNavConsole;
+
+    private TextView labelNavHome;
+    private TextView labelNavCatalog;
+    private TextView labelNavTools;
+    private TextView labelNavConsole;
+
+    // Вкладка 0: Главная
     private TextView txtHostOsBadge;
     private TextView txtDeviceModel;
+    private Button btnRefresh;
+    private TextView txtPreparedBadge;
+    private TextView txtActiveTitle;
+    private TextView txtImgPath;
+    private LinearLayout layoutProgress;
+    private ProgressBar dlProgress;
+    private TextView txtProgressLabel;
+    private Button btnCancelDl;
+    private Button btnPrepare;
+    private Button btnSwitch;
+    private View cardOpenStore;
+    private TextView txtStoreSubtitle;
     private TextView indRoot;
     private TextView indSelinux;
     private TextView indLock;
     private TextView indDisk;
     private TextView indBattery;
-    private TextView indStageStorage;
-    private TextView txtPreparedBadge;
-    private TextView txtActiveTitle;
-    private TextView txtImgPath;
-    private TextView txtProgressLabel;
-    private TextView txtLog;
-    private TextView btnClearLog;
-    private LinearLayout layoutProgress;
-    private ProgressBar dlProgress;
-    private ScrollView logScroll;
 
-    private Button btnRefresh;
-    private Button btnCancelDl;
-    private Button btnOpenCatalog;
-    private Button btnCatDownloaded;
-    private Button btnCatA17;
-    private Button btnCatOem;
-    private Button btnCatAosp;
-    private Button btnDiag;
-    private Button btnExportLogs;
-    private Button btnWipeGuest;
-    private Button btnPrepare;
-    private Button btnSwitch;
-    private Button btnReturn;
+    // Вкладка 1: Встроенный каталог оболочек
+    private RomCatalogController catalogController;
+
+    // Вкладка 2: Инструменты
+    private TextView txtStorageTotal;
+    private ProgressBar storageBar;
+    private TextView txtStorageDetails;
+    private Button btnCleanTemp;
+    private View rowToolDiag;
+    private View rowToolExport;
+    private View rowToolWipe;
+    private View rowToolReturn;
+
+    // Вкладка 3: Консоль
+    private Button btnCopyLog;
+    private Button btnClearLog;
+    private Button btnConsoleExport;
+    private ScrollView logScroll;
+    private TextView txtLog;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -120,7 +163,7 @@ public class MainActivity extends Activity {
     private volatile HttpURLConnection activeConn = null;
     private volatile InputStream activeStream = null;
 
-    private Dialog activePickerDialog = null;
+    private int currentTab = TAB_HOME;
 
     private volatile String hostOsName = "ColorOS 17";
     private volatile String hostDeviceLabel = "RMX5101";
@@ -142,14 +185,35 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
+        // Вкладки и навигация
+        tabHome = findViewById(R.id.tabHome);
+        tabCatalog = findViewById(R.id.tabCatalog);
+        tabTools = findViewById(R.id.tabTools);
+        tabConsole = findViewById(R.id.tabConsole);
+
+        navHome = findViewById(R.id.navHome);
+        navCatalog = findViewById(R.id.navCatalog);
+        navTools = findViewById(R.id.navTools);
+        navConsole = findViewById(R.id.navConsole);
+
+        iconNavHome = findViewById(R.id.iconNavHome);
+        iconNavCatalog = findViewById(R.id.iconNavCatalog);
+        iconNavTools = findViewById(R.id.iconNavTools);
+        iconNavConsole = findViewById(R.id.iconNavConsole);
+
+        labelNavHome = findViewById(R.id.labelNavHome);
+        labelNavCatalog = findViewById(R.id.labelNavCatalog);
+        labelNavTools = findViewById(R.id.labelNavTools);
+        labelNavConsole = findViewById(R.id.labelNavConsole);
+
+        // Главная
+        View heroCard = findViewById(R.id.heroCard);
+        if (heroCard != null) {
+            heroCard.setClipToOutline(true);
+        }
         txtHostOsBadge = findViewById(R.id.txtHostOsBadge);
         txtDeviceModel = findViewById(R.id.txtDeviceModel);
-        indRoot = findViewById(R.id.indRoot);
-        indSelinux = findViewById(R.id.indSelinux);
-        indLock = findViewById(R.id.indLock);
-        indDisk = findViewById(R.id.indDisk);
-        indBattery = findViewById(R.id.indBattery);
-        indStageStorage = findViewById(R.id.indStageStorage);
+        btnRefresh = findViewById(R.id.btnRefresh);
         txtPreparedBadge = findViewById(R.id.txtPreparedBadge);
         txtActiveTitle = findViewById(R.id.txtActiveTitle);
         txtImgPath = findViewById(R.id.txtImgPath);
@@ -157,25 +221,106 @@ public class MainActivity extends Activity {
         dlProgress = findViewById(R.id.dlProgress);
         txtProgressLabel = findViewById(R.id.txtProgressLabel);
         btnCancelDl = findViewById(R.id.btnCancelDl);
-        txtLog = findViewById(R.id.txtLog);
-        btnClearLog = findViewById(R.id.btnClearLog);
-        logScroll = findViewById(R.id.logScroll);
-
-        btnRefresh = findViewById(R.id.btnRefresh);
-        btnOpenCatalog = findViewById(R.id.btnOpenCatalog);
-        btnCatDownloaded = findViewById(R.id.btnCatDownloaded);
-        btnCatA17 = findViewById(R.id.btnCatA17);
-        btnCatOem = findViewById(R.id.btnCatOem);
-        btnCatAosp = findViewById(R.id.btnCatAosp);
-        btnDiag = findViewById(R.id.btnDiag);
-        btnExportLogs = findViewById(R.id.btnExportLogs);
-        btnWipeGuest = findViewById(R.id.btnWipeGuest);
         btnPrepare = findViewById(R.id.btnPrepare);
         btnSwitch = findViewById(R.id.btnSwitch);
-        btnReturn = findViewById(R.id.btnReturn);
+        cardOpenStore = findViewById(R.id.cardOpenStore);
+        txtStoreSubtitle = findViewById(R.id.txtStoreSubtitle);
+        indRoot = findViewById(R.id.indRoot);
+        indSelinux = findViewById(R.id.indSelinux);
+        indLock = findViewById(R.id.indLock);
+        indDisk = findViewById(R.id.indDisk);
+        indBattery = findViewById(R.id.indBattery);
 
-        btnOpenCatalog.setText("📦 Открыть каталог образов (" + RomCatalog.getPresetCount() + " GSI)");
+        // Инструменты
+        txtStorageTotal = findViewById(R.id.txtStorageTotal);
+        storageBar = findViewById(R.id.storageBar);
+        txtStorageDetails = findViewById(R.id.txtStorageDetails);
+        btnCleanTemp = findViewById(R.id.btnCleanTemp);
+        rowToolDiag = findViewById(R.id.rowToolDiag);
+        rowToolExport = findViewById(R.id.rowToolExport);
+        rowToolWipe = findViewById(R.id.rowToolWipe);
+        rowToolReturn = findViewById(R.id.rowToolReturn);
 
+        // Консоль
+        btnCopyLog = findViewById(R.id.btnCopyLog);
+        btnClearLog = findViewById(R.id.btnClearLog);
+        btnConsoleExport = findViewById(R.id.btnConsoleExport);
+        logScroll = findViewById(R.id.logScroll);
+        txtLog = findViewById(R.id.txtLog);
+
+        // Встроенный каталог (Вкладка 1)
+        View catalogRoot = findViewById(R.id.tabCatalogRoot);
+        catalogController = new RomCatalogController(this, catalogRoot, new RomCatalogController.Listener() {
+            @Override
+            public void onDownloadPreset(RomCatalog.GsiPreset preset, boolean autoPrepare) {
+                if (preset == null) return;
+                switchTab(TAB_HOME);
+                downloadAndUnpackGsi(preset.id, preset.title, preset.url, preset.ext, autoPrepare);
+            }
+
+            @Override
+            public void onSelectLocalImage(String path, boolean autoPrepare) {
+                if (path == null || path.trim().isEmpty()) return;
+                setSelectedImageUi(path);
+                appendLog("[UI] Выбран локальный образ: " + path);
+                switchTab(TAB_HOME);
+                if (autoPrepare) {
+                    if (!lockDisabledOk) {
+                        showBlockedByLockDialog();
+                    } else {
+                        runStageScript("guest_prepare.sh", shellQuote(path), "Этап 2: Подготовка контейнера");
+                    }
+                }
+            }
+
+            @Override
+            public void onDeleteLocalImage(String path) {
+                requestDeleteLocalImage(path);
+            }
+
+            @Override
+            public void onCustomUrlRequested() {
+                showCustomUrlDialog();
+            }
+
+            @Override
+            public void onFilePickerRequested() {
+                launchFilePicker();
+            }
+
+            @Override
+            public void onManualPathRequested() {
+                showManualPathDialog();
+            }
+        });
+
+        // Обработчики нижней навигации
+        navHome.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                switchTab(TAB_HOME);
+            }
+        });
+        navCatalog.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                switchTab(TAB_CATALOG);
+            }
+        });
+        navTools.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                switchTab(TAB_TOOLS);
+            }
+        });
+        navConsole.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                switchTab(TAB_CONSOLE);
+            }
+        });
+
+        // Обработчики Главной вкладки
         btnRefresh.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -190,66 +335,10 @@ public class MainActivity extends Activity {
             }
         });
 
-        btnOpenCatalog.setOnClickListener(new View.OnClickListener() {
+        cardOpenStore.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                openRomPicker(RomCatalog.CAT_ALL);
-            }
-        });
-
-        btnCatDownloaded.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                openRomPicker(RomCatalog.CAT_DOWNLOADED);
-            }
-        });
-
-        btnCatA17.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                openRomPicker(RomCatalog.CAT_A17);
-            }
-        });
-
-        btnCatOem.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                openRomPicker(RomCatalog.CAT_OEM);
-            }
-        });
-
-        btnCatAosp.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                openRomPicker(RomCatalog.CAT_AOSP);
-            }
-        });
-
-        indStageStorage.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showStorageBreakdownDialog();
-            }
-        });
-
-        btnDiag.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                runStageScript("diag_realme.sh", "", "Диагностика " + hostOsName);
-            }
-        });
-
-        btnExportLogs.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                exportLogs();
-            }
-        });
-
-        btnWipeGuest.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showWipeGuestConfirmDialog();
+                switchTab(TAB_CATALOG);
             }
         });
 
@@ -257,7 +346,8 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 if (selectedImgPath == null || selectedImgPath.trim().isEmpty()) {
-                    appendLog("[UI] Сначала выберите или скачайте оболочку из каталога ниже.");
+                    appendLog("[UI] Сначала выберите или скачайте оболочку во вкладке «Оболочки».");
+                    switchTab(TAB_CATALOG);
                     return;
                 }
                 if (!lockDisabledOk) {
@@ -300,10 +390,57 @@ public class MainActivity extends Activity {
             }
         });
 
-        btnReturn.setOnClickListener(new View.OnClickListener() {
+        // Обработчики вкладки Инструменты
+        btnCleanTemp.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                cleanTempStorage();
+            }
+        });
+
+        rowToolDiag.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (busy.get()) {
+                    appendLog("[UI] Дождитесь завершения текущей операции.");
+                    return;
+                }
+                switchTab(TAB_CONSOLE);
+                runStageScript("diag_realme.sh", "", "Диагностика " + hostOsName);
+            }
+        });
+
+        rowToolExport.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                exportLogs();
+            }
+        });
+
+        rowToolWipe.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showWipeGuestConfirmDialog();
+            }
+        });
+
+        rowToolReturn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (busy.get()) {
+                    appendLog("[UI] Дождитесь завершения текущей операции.");
+                    return;
+                }
+                switchTab(TAB_CONSOLE);
                 runStageScript("return_to_coloros.sh", "", "Безопасный выход");
+            }
+        });
+
+        // Обработчики вкладки Консоль
+        btnCopyLog.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                copyConsoleLogs();
             }
         });
 
@@ -315,29 +452,127 @@ public class MainActivity extends Activity {
             }
         });
 
+        btnConsoleExport.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                exportLogs();
+            }
+        });
+
+        txtStoreSubtitle.setText(RomCatalog.getPresetCount() + " проверенных GSI · 0 скачано");
+
         hostOsName = detectInitialHostOs();
         hostDeviceLabel = detectInitialDeviceLabel();
         updateHostInfoHeaderUi();
+        pushCatalogDataUi();
+        switchTab(TAB_HOME);
 
         trimUiConsoleLogIfOversized();
-        appendLog("=== Realme GSI Switcher v2.2.0 (OneOS UI · " + hostDeviceLabel + " / " + hostOsName + ") ===");
+        appendLog("=== ColorGSI v2.3.0 (OLED 4-Tab · " + hostDeviceLabel + " / " + hostOsName + ") ===");
         appendLog("Изоляция: binder_bridge + приватный /data + VINTF-защита");
         updatePreparedBadgeUi();
         refreshPreflightIndicators(true);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (currentTab != TAB_HOME) {
+            switchTab(TAB_HOME);
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (catalogController != null) {
+            catalogController.dismissActiveDialog();
+        }
+        downloadCancelled.set(true);
+        closeActiveDownloadHandlesAsync();
+        executor.shutdownNow();
+    }
+
+    private void switchTab(int tabIndex) {
+        if (currentTab == TAB_CATALOG && tabIndex != TAB_CATALOG) {
+            hideSoftKeyboard();
+        }
+        currentTab = tabIndex;
+        tabHome.setVisibility(tabIndex == TAB_HOME ? View.VISIBLE : View.GONE);
+        tabCatalog.setVisibility(tabIndex == TAB_CATALOG ? View.VISIBLE : View.GONE);
+        tabTools.setVisibility(tabIndex == TAB_TOOLS ? View.VISIBLE : View.GONE);
+        tabConsole.setVisibility(tabIndex == TAB_CONSOLE ? View.VISIBLE : View.GONE);
+
+        styleNavItem(navHome, iconNavHome, labelNavHome, tabIndex == TAB_HOME);
+        styleNavItem(navCatalog, iconNavCatalog, labelNavCatalog, tabIndex == TAB_CATALOG);
+        styleNavItem(navTools, iconNavTools, labelNavTools, tabIndex == TAB_TOOLS);
+        styleNavItem(navConsole, iconNavConsole, labelNavConsole, tabIndex == TAB_CONSOLE);
+
+        if (tabIndex == TAB_CONSOLE && logScroll != null) {
+            logScroll.post(new Runnable() {
+                @Override
+                public void run() {
+                    logScroll.fullScroll(View.FOCUS_DOWN);
+                }
+            });
+        }
+    }
+
+    private void hideSoftKeyboard() {
+        View focused = getCurrentFocus();
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            View tokenView = focused != null ? focused : getWindow().getDecorView();
+            if (tokenView != null) {
+                imm.hideSoftInputFromWindow(tokenView.getWindowToken(), 0);
+            }
+        }
+        if (focused != null) {
+            focused.clearFocus();
+        }
+    }
+
+    private void styleNavItem(View container, ImageView icon, TextView label, boolean active) {
+        if (active) {
+            container.setBackgroundResource(R.drawable.nav_pill_active);
+            icon.setImageTintList(ColorStateList.valueOf(Color.parseColor("#38BDF8")));
+            label.setTextColor(Color.parseColor("#F8FAFC"));
+            label.setTypeface(null, Typeface.BOLD);
+        } else {
+            container.setBackgroundColor(Color.TRANSPARENT);
+            icon.setImageTintList(ColorStateList.valueOf(Color.parseColor("#64748B")));
+            label.setTextColor(Color.parseColor("#64748B"));
+            label.setTypeface(null, Typeface.NORMAL);
+        }
+    }
+
+    private void copyConsoleLogs() {
+        String text = logBuffer.toString();
+        if (text.trim().isEmpty()) {
+            Toast.makeText(this, "Консоль пуста", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("ColorGSI Logs", text));
+            Toast.makeText(this, "Логи скопированы в буфер обмена", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private static String detectInitialHostOs() {
         String rel = (Build.VERSION.RELEASE != null && !Build.VERSION.RELEASE.trim().isEmpty())
             ? Build.VERSION.RELEASE.trim()
             : ("SDK " + Build.VERSION.SDK_INT);
+        String modelLow = (Build.MODEL != null ? Build.MODEL : "").trim().toLowerCase(Locale.US);
         String combined = ((Build.MANUFACTURER != null ? Build.MANUFACTURER : "") + " "
             + (Build.BRAND != null ? Build.BRAND : "") + " "
-            + (Build.MODEL != null ? Build.MODEL : "")).toLowerCase(Locale.US);
+            + modelLow).toLowerCase(Locale.US);
+        if (modelLow.startsWith("rmx") || combined.contains("realme") || combined.contains("oppo")) {
+            return "ColorOS " + rel;
+        }
         if (combined.contains("oneplus")) {
             return "OxygenOS " + rel;
-        }
-        if (combined.contains("realme") || combined.contains("oppo") || combined.contains("rmx")) {
-            return "ColorOS " + rel;
         }
         if (combined.contains("xiaomi") || combined.contains("redmi") || combined.contains("poco")) {
             return "HyperOS " + rel;
@@ -381,23 +616,6 @@ public class MainActivity extends Activity {
                 }
             }
         });
-    }
-
-    @Override
-    protected void onDestroy() {
-        super.onDestroy();
-        if (activePickerDialog != null) {
-            try {
-                if (activePickerDialog.isShowing()) {
-                    activePickerDialog.dismiss();
-                }
-            } catch (Exception ignored) {
-            }
-            activePickerDialog = null;
-        }
-        downloadCancelled.set(true);
-        closeActiveDownloadHandlesAsync();
-        executor.shutdownNow();
     }
 
     private AlertDialog.Builder newAlertBuilder() {
@@ -450,19 +668,44 @@ public class MainActivity extends Activity {
         uiHandler.post(new Runnable() {
             @Override
             public void run() {
-                btnRefresh.setEnabled(enabled);
-                btnOpenCatalog.setEnabled(enabled);
-                btnCatDownloaded.setEnabled(enabled);
-                btnCatA17.setEnabled(enabled);
-                btnCatOem.setEnabled(enabled);
-                btnCatAosp.setEnabled(enabled);
-                btnDiag.setEnabled(enabled);
-                btnExportLogs.setEnabled(enabled);
-                btnWipeGuest.setEnabled(enabled);
-                btnPrepare.setEnabled(enabled);
-                btnSwitch.setEnabled(enabled);
-                btnReturn.setEnabled(enabled);
-                indStageStorage.setEnabled(enabled);
+                float alpha = enabled ? 1.0f : 0.45f;
+                View[] controls = new View[] {
+                    btnRefresh,
+                    btnPrepare,
+                    btnSwitch,
+                    btnCleanTemp,
+                    rowToolDiag,
+                    rowToolExport,
+                    rowToolWipe,
+                    rowToolReturn,
+                    btnConsoleExport
+                };
+                for (View v : controls) {
+                    if (v != null) {
+                        v.setEnabled(enabled);
+                        v.setAlpha(alpha);
+                    }
+                }
+                if (catalogController != null) {
+                    catalogController.setInteractiveEnabled(enabled);
+                }
+            }
+        });
+    }
+
+    private void pushCatalogDataUi() {
+        final List<RomCatalog.LocalImage> snapshot;
+        synchronized (storageLock) {
+            snapshot = new ArrayList<>(cachedLocalImages);
+        }
+        final String curSelected = selectedImgPath != null ? selectedImgPath : "";
+        final String activePrepared = stagePrepared ? preparedImagePath : "";
+        uiHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (catalogController != null) {
+                    catalogController.updateData(snapshot, curSelected, activePrepared);
+                }
             }
         });
     }
@@ -489,6 +732,7 @@ public class MainActivity extends Activity {
                 updatePreparedBadgeUi();
             }
         });
+        pushCatalogDataUi();
     }
 
     private long lookupImageSizeBytes(String path) {
@@ -528,6 +772,10 @@ public class MainActivity extends Activity {
                 }
             }
         });
+    }
+
+    private void setProgressUi(final boolean visible, final int pct, final String label) {
+        setProgressUi(visible, pct, label, true);
     }
 
     private void setProgressUi(final boolean visible, final int pct, final String label, final boolean showCancel) {
@@ -581,80 +829,6 @@ public class MainActivity extends Activity {
             }, "dl-cancel");
             t.setDaemon(true);
             t.start();
-        }
-    }
-
-    private void openRomPicker(int initialCategory) {
-        if (busy.get()) {
-            appendLog("[UI] Дождитесь завершения текущей операции.");
-            return;
-        }
-        if (activePickerDialog != null && activePickerDialog.isShowing()) {
-            return;
-        }
-        final List<RomCatalog.LocalImage> snapshot;
-        synchronized (storageLock) {
-            snapshot = new ArrayList<>(cachedLocalImages);
-        }
-        String activePrepared = stagePrepared ? preparedImagePath : "";
-        final Dialog dlg = RomPickerDialog.show(
-            this,
-            initialCategory,
-            snapshot,
-            selectedImgPath,
-            activePrepared,
-            new RomPickerDialog.Listener() {
-                @Override
-                public void onDownloadPreset(RomCatalog.GsiPreset preset, boolean autoPrepare) {
-                    if (preset == null) return;
-                    downloadAndUnpackGsi(preset.id, preset.title, preset.url, preset.ext, autoPrepare);
-                }
-
-                @Override
-                public void onSelectLocalImage(String path, boolean autoPrepare) {
-                    if (path == null || path.trim().isEmpty()) return;
-                    setSelectedImageUi(path);
-                    appendLog("[UI] Выбран локальный образ: " + path);
-                    if (autoPrepare) {
-                        if (!lockDisabledOk) {
-                            showBlockedByLockDialog();
-                        } else {
-                            runStageScript("guest_prepare.sh", shellQuote(path), "Этап 2: Подготовка контейнера");
-                        }
-                    }
-                }
-
-                @Override
-                public void onDeleteLocalImage(String path) {
-                    requestDeleteLocalImage(path);
-                }
-
-                @Override
-                public void onCustomUrlRequested() {
-                    showCustomUrlDialog();
-                }
-
-                @Override
-                public void onFilePickerRequested() {
-                    launchFilePicker();
-                }
-
-                @Override
-                public void onManualPathRequested() {
-                    showManualPathDialog();
-                }
-            }
-        );
-        activePickerDialog = dlg;
-        if (dlg != null) {
-            dlg.setOnDismissListener(new DialogInterface.OnDismissListener() {
-                @Override
-                public void onDismiss(DialogInterface d) {
-                    if (activePickerDialog == dlg) {
-                        activePickerDialog = null;
-                    }
-                }
-            });
         }
     }
 
@@ -728,41 +902,8 @@ public class MainActivity extends Activity {
         appendLog("[БЕЗОПАСНОСТЬ] Запуск заблокирован: проверьте блокировку экрана и разблокировку User 0 CE!");
         newAlertBuilder()
             .setTitle("Запуск запрещён")
-            .setMessage("Обнаружена активная защита экрана " + hostOsName + " (PIN/пароль/ключ/биометрия) или неразблокированный User 0 CE.\n\nОтключите PIN/пароль и биометрию в настройках " + hostOsName + ", затем нажмите «↻ Обновить».")
+            .setMessage("Обнаружена активная защита экрана " + hostOsName + " (PIN/пароль/ключ/биометрия) или неразблокированный User 0 CE.\n\nОтключите PIN/пароль и биометрию в настройках " + hostOsName + ", затем нажмите «↻» на главной.")
             .setPositiveButton("Понятно", null)
-            .show();
-    }
-
-    private void showStorageBreakdownDialog() {
-        if (busy.get()) {
-            appendLog("[UI] Дождитесь завершения текущей операции.");
-            return;
-        }
-        StringBuilder sb = new StringBuilder();
-        sb.append("Образы GSI (.img): ").append(storageImagesCount).append(" шт. · ").append(formatMb(storageImagesMb)).append('\n');
-        sb.append("Данные гостя (guest_data): ").append(formatMb(storageGuestDataMb)).append('\n');
-        sb.append("Кэш APEX (apex_payloads): ").append(formatMb(storageApexMb)).append('\n');
-        sb.append("Временные файлы (temp): ").append(formatMb(storageTempMb)).append('\n');
-        sb.append("──────────────────────────\n");
-        sb.append("Всего в gsi_stage: ").append(formatMb(storageTotalMb)).append('\n');
-        sb.append("Состояние rootfs: ").append(rootfsMounted ? "смонтирован" : "размонтирован");
-
-        newAlertBuilder()
-            .setTitle("Хранилище контейнера GSI")
-            .setMessage(sb.toString())
-            .setPositiveButton("Очистить временные файлы", new DialogInterface.OnClickListener() {
-                @Override
-                public void onClick(DialogInterface dialog, int which) {
-                    cleanTempStorage();
-                }
-            })
-            .setNeutralButton("Обновить", new DialogInterface.OnClickListener() {
-                @Override
-                public void onClick(DialogInterface dialog, int which) {
-                    refreshPreflightIndicators(false);
-                }
-            })
-            .setNegativeButton("Закрыть", null)
             .show();
     }
 
@@ -772,6 +913,7 @@ public class MainActivity extends Activity {
             return;
         }
         setButtonsEnabled(false);
+        setProgressUi(true, -1, "Очистка временных файлов...", false);
         executor.execute(new Runnable() {
             @Override
             public void run() {
@@ -788,6 +930,7 @@ public class MainActivity extends Activity {
                     int rc = runRootCommandRaw("sh " + STAGE_SCRIPTS + "/gsi_tools.sh clean_temp", true);
                     appendLog("=== Завершено (код возврата: " + rc + ") ===");
                 } finally {
+                    setProgressUi(false, 0, "", false);
                     refreshPreflightIndicatorsSync();
                     busy.set(false);
                     setButtonsEnabled(true);
@@ -809,6 +952,11 @@ public class MainActivity extends Activity {
             .setPositiveButton("Сбросить гостя", new DialogInterface.OnClickListener() {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
+                    if (busy.get()) {
+                        appendLog("[UI] Дождитесь завершения текущей операции.");
+                        return;
+                    }
+                    switchTab(TAB_CONSOLE);
                     runStageScript("gsi_tools.sh", "wipe_guest", "Сброс данных гостя (wipe_guest)");
                 }
             })
@@ -990,12 +1138,14 @@ public class MainActivity extends Activity {
             .setPositiveButton("Скачать + подготовить", new DialogInterface.OnClickListener() {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
+                    switchTab(TAB_HOME);
                     downloadAndUnpackGsi(id, title, url, ext, true);
                 }
             })
             .setNeutralButton("Только скачать", new DialogInterface.OnClickListener() {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
+                    switchTab(TAB_HOME);
                     downloadAndUnpackGsi(id, title, url, ext, false);
                 }
             })
@@ -1123,7 +1273,7 @@ public class MainActivity extends Activity {
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(25000);
                 conn.setReadTimeout(60000);
-                conn.setRequestProperty("User-Agent", "curl/8.5.0 RealmeGSISwitcher/2.2");
+                conn.setRequestProperty("User-Agent", "curl/8.5.0 RealmeGSISwitcher/2.3");
 
                 int code = conn.getResponseCode();
                 if (downloadCancelled.get()) {
@@ -1277,6 +1427,7 @@ public class MainActivity extends Activity {
                     if (!path.isEmpty()) {
                         setSelectedImageUi(path);
                         appendLog("[UI] Выбран образ GSI: " + path);
+                        switchTab(TAB_HOME);
                     }
                 }
             })
@@ -1294,6 +1445,7 @@ public class MainActivity extends Activity {
                 if (resolved != null && !resolved.isEmpty()) {
                     setSelectedImageUi(resolved);
                     appendLog("[UI] Выбран образ GSI: " + resolved);
+                    switchTab(TAB_HOME);
                 } else {
                     appendLog("[UI] Не удалось автоматически получить абсолютный путь из URI: " + uri);
                     showManualPathDialog();
@@ -1528,23 +1680,50 @@ public class MainActivity extends Activity {
                 appendLog("[UI] Подхвачен образ: " + autoPick);
             } else {
                 updatePreparedBadgeUi();
+                pushCatalogDataUi();
             }
         } else {
             setSelectedImageUi(selectedImgPath);
         }
 
         final int fCount = imgCount;
-        final int fTotalMb = totalMb;
+        final int fImgMb = imgMb;
+        final int fGuestMb = guestMb;
+        final int fApexMb = apexMb;
         final int fTempMb = tempMb;
+        final int fTotalMb = totalMb;
+        final boolean fMounted = mounted;
+        final int barPct = computeStorageBarPercent(totalMb);
+
         uiHandler.post(new Runnable() {
             @Override
             public void run() {
-                String tempPart = fTempMb > 0 ? (", temp: " + formatMb(fTempMb)) : "";
-                indStageStorage.setText("💾 Хранилище GSI: " + formatMb(fTotalMb)
-                    + " · образы: " + fCount + tempPart + "  ▸");
-                btnCatDownloaded.setText(fCount > 0 ? ("★ Мои (" + fCount + ")") : "★ Мои");
+                txtStoreSubtitle.setText(RomCatalog.getPresetCount() + " проверенных GSI · " + fCount + " скачано");
+                txtStorageTotal.setText(formatMb(fTotalMb));
+                storageBar.setProgress(barPct);
+                String mountPart = fMounted ? " · rootfs смонтирован" : "";
+                txtStorageDetails.setText("Образы: " + formatMb(fImgMb) + " (" + fCount + ")"
+                    + " · Гость: " + formatMb(fGuestMb)
+                    + " · APEX: " + formatMb(fApexMb)
+                    + " · Temp: " + formatMb(fTempMb)
+                    + mountPart);
             }
         });
+    }
+
+    private int computeStorageBarPercent(int stageMb) {
+        if (stageMb <= 0) return 0;
+        long totalDataMb = 32768L;
+        try {
+            StatFs stat = new StatFs(getFilesDir().getAbsolutePath());
+            long bytes = stat.getTotalBytes();
+            if (bytes > 0L) {
+                totalDataMb = Math.max(1024L, bytes / 1048576L);
+            }
+        } catch (Exception ignored) {
+        }
+        int pct = (int) Math.round((stageMb * 100.0) / totalDataMb);
+        return Math.max(4, Math.min(100, pct));
     }
 
     private static String formatMb(int mb) {
@@ -1634,6 +1813,7 @@ public class MainActivity extends Activity {
             return;
         }
         setButtonsEnabled(false);
+        setProgressUi(true, -1, title + "...", false);
         executor.execute(new Runnable() {
             @Override
             public void run() {
@@ -1647,6 +1827,7 @@ public class MainActivity extends Activity {
                     int rc = runRootCommandRaw(fullCmd, true);
                     appendLog("=== Завершено (код возврата: " + rc + ") ===");
                 } finally {
+                    setProgressUi(false, 0, "", false);
                     refreshPreflightIndicatorsSync();
                     busy.set(false);
                     setButtonsEnabled(true);

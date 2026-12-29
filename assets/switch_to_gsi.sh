@@ -128,6 +128,15 @@ if [ -n "$RP" ]; then
     set_mem_prop persist.device_config.configuration.disable_rescue_party true
     set_mem_prop persist.sys.enable_rescue_party false
     sw_log "OK: в памяти (-n) выставлены ro.crypto.type=none, ro.crypto.state=unencrypted и отключён RescueParty (было: $ORIG_CTYPE/$ORIG_CSTATE)."
+
+    # Очищаем ro.frp.pst строго в памяти (-n), чтобы SystemServer безопасно пропустил
+    # PersistentDataBlockService на phase 500 (без касания реального FRP-раздела и без ENOTTY на BLKGETSIZE64).
+    ORIG_FRP="$(getprop ro.frp.pst 2>/dev/null | tr -d ' \t\r\n' || true)"
+    if [ -n "$ORIG_FRP" ]; then
+        printf '%s\n' "$ORIG_FRP" > "$FLAGS_DIR/orig_frp_prop"
+        "$RP" -n ro.frp.pst "" 2>/dev/null || "$RP" -n --delete ro.frp.pst 2>/dev/null || true
+        sw_log "OK: в памяти (-n) очищен ro.frp.pst (было: $ORIG_FRP) — PersistentDataBlockService будет безопасно пропущен."
+    fi
 fi
 set_mem_prop sys.rescue_boot_count 0
 set_mem_prop audio.offload.disable 1

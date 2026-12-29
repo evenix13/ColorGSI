@@ -60,27 +60,37 @@ detect_host_os() {
     mfr="$(getprop ro.product.manufacturer 2>/dev/null | tr -d '\r\n' | tr 'A-Z' 'a-z' || true)"
     brand="$(getprop ro.product.brand 2>/dev/null | tr -d '\r\n' | tr 'A-Z' 'a-z' || true)"
     model="$(getprop ro.product.model 2>/dev/null | tr -d '\r\n' || true)"
+    model_low="$(printf '%s' "$model" | tr 'A-Z' 'a-z')"
 
     os_name="Android"
-    if [ "$brand" = "oneplus" ] || [ "$mfr" = "oneplus" ]; then
-        os_name="OxygenOS"
-    elif [ -n "$oplus" ] || [ "$brand" = "realme" ] || [ "$mfr" = "realme" ] || [ "$brand" = "oppo" ] || [ "$mfr" = "oppo" ] || [ "$model" = "RMX5101" ]; then
-        os_name="ColorOS"
-    elif [ -n "$mios" ]; then
-        os_name="HyperOS"
-    elif [ -n "$miui" ] || [ "$brand" = "xiaomi" ] || [ "$brand" = "redmi" ] || [ "$brand" = "poco" ] || [ "$mfr" = "xiaomi" ]; then
-        case "$miui" in
-            V816*|OS*) os_name="HyperOS" ;;
-            *) os_name="MIUI" ;;
+    case "$model_low" in
+        rmx*) os_name="ColorOS" ;;
+    esac
+    if [ "$os_name" = "Android" ]; then
+        case "$brand:$mfr" in
+            *realme*|*oppo*) os_name="ColorOS" ;;
+            *oneplus*) os_name="OxygenOS" ;;
+            *)
+                if [ -n "$oplus" ]; then
+                    os_name="ColorOS"
+                elif [ -n "$mios" ]; then
+                    os_name="HyperOS"
+                elif [ -n "$miui" ] || [ "$brand" = "xiaomi" ] || [ "$brand" = "redmi" ] || [ "$brand" = "poco" ] || [ "$mfr" = "xiaomi" ]; then
+                    case "$miui" in
+                        V816*|OS*) os_name="HyperOS" ;;
+                        *) os_name="MIUI" ;;
+                    esac
+                elif [ -n "$vivo" ] || [ "$brand" = "vivo" ] || [ "$brand" = "iqoo" ] || [ "$mfr" = "vivo" ]; then
+                    os_name="OriginOS"
+                elif [ "$brand" = "nothing" ] || [ "$mfr" = "nothing" ]; then
+                    os_name="Nothing OS"
+                elif [ "$brand" = "google" ] || [ "$mfr" = "google" ]; then
+                    os_name="Pixel Android"
+                elif [ "$brand" = "motorola" ] || [ "$mfr" = "motorola" ]; then
+                    os_name="HelloUI"
+                fi
+                ;;
         esac
-    elif [ -n "$vivo" ] || [ "$brand" = "vivo" ] || [ "$brand" = "iqoo" ] || [ "$mfr" = "vivo" ]; then
-        os_name="OriginOS"
-    elif [ "$brand" = "nothing" ] || [ "$mfr" = "nothing" ]; then
-        os_name="Nothing OS"
-    elif [ "$brand" = "google" ] || [ "$mfr" = "google" ]; then
-        os_name="Pixel Android"
-    elif [ "$brand" = "motorola" ] || [ "$mfr" = "motorola" ]; then
-        os_name="HelloUI"
     fi
 
     if [ -n "$rel" ]; then

@@ -198,7 +198,7 @@ fi
 for tag in SurfaceFlinger AString libbinder.Parcel MediaCodecList AidlConversionCppNdk; do
     setprop "log.tag.$tag" "" 2>/dev/null || true
 done
-if [ -f "$FLAGS_DIR/orig_crypto_props" ]; then
+if [ -f "$FLAGS_DIR/orig_crypto_props" ] || [ -f "$FLAGS_DIR/orig_frp_prop" ]; then
     RP_BIN=""
     if command -v find_resetprop >/dev/null 2>&1; then
         RP_BIN="$(find_resetprop 2>/dev/null || true)"
@@ -214,12 +214,21 @@ if [ -f "$FLAGS_DIR/orig_crypto_props" ]; then
             if [ -n "$c" ] && [ -x "$c" ]; then RP_BIN="$c"; break; fi
         done
     fi
-    if [ -n "$RP_BIN" ]; then
-        read -r orig_ct orig_cs < "$FLAGS_DIR/orig_crypto_props" || true
-        [ -n "${orig_ct:-}" ] && { "$RP_BIN" -n ro.crypto.type "$orig_ct" 2>/dev/null || "$RP_BIN" ro.crypto.type "$orig_ct" 2>/dev/null || true; }
-        [ -n "${orig_cs:-}" ] && { "$RP_BIN" -n ro.crypto.state "$orig_cs" 2>/dev/null || "$RP_BIN" ro.crypto.state "$orig_cs" 2>/dev/null || true; }
+    if [ -f "$FLAGS_DIR/orig_crypto_props" ]; then
+        if [ -n "$RP_BIN" ]; then
+            read -r orig_ct orig_cs < "$FLAGS_DIR/orig_crypto_props" || true
+            [ -n "${orig_ct:-}" ] && { "$RP_BIN" -n ro.crypto.type "$orig_ct" 2>/dev/null || "$RP_BIN" ro.crypto.type "$orig_ct" 2>/dev/null || true; }
+            [ -n "${orig_cs:-}" ] && { "$RP_BIN" -n ro.crypto.state "$orig_cs" 2>/dev/null || "$RP_BIN" ro.crypto.state "$orig_cs" 2>/dev/null || true; }
+        fi
+        rm -f "$FLAGS_DIR/orig_crypto_props"
     fi
-    rm -f "$FLAGS_DIR/orig_crypto_props"
+    if [ -f "$FLAGS_DIR/orig_frp_prop" ]; then
+        if [ -n "$RP_BIN" ]; then
+            read -r orig_frp < "$FLAGS_DIR/orig_frp_prop" || true
+            [ -n "${orig_frp:-}" ] && { "$RP_BIN" -n ro.frp.pst "$orig_frp" 2>/dev/null || "$RP_BIN" ro.frp.pst "$orig_frp" 2>/dev/null || true; }
+        fi
+        rm -f "$FLAGS_DIR/orig_frp_prop"
+    fi
 fi
 
 # 6. Итоговый статус готовности к безопасной перезагрузке

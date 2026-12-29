@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Realme GSI Switcher</string>
+    <string name="brand_title">ColorGSI</string>
     <string name="subtitle">RMX5101 · ColorOS 17 · Изолированный контейнер</string>
     <string name="btn_diag">Диагностика</string>
     <string name="btn_pick">Свой файл / URL</string>
@@ -13,5 +14,34 @@
     <string name="btn_cancel_dl">✕ Отмена</string>
     <string name="btn_open_catalog">📦 Открыть каталог образов (18 GSI)</string>
     <string name="stage_storage_loading">💾 Хранилище GSI: подсчёт...</string>
-    <string name="no_img_selected">Образ не выбран — выберите оболочку ниже</string>
+    <string name="no_img_selected">Образ не выбран — перейдите в «Оболочки»</string>
+
+    <!-- Навигация (4 вкладки) -->
+    <string name="nav_home">Главная</string>
+    <string name="nav_catalog">Оболочки</string>
+    <string name="nav_tools">Инструменты</string>
+    <string name="nav_console">Консоль</string>
+
+    <!-- Карточка-тизер каталога -->
+    <string name="store_teaser_title">Каталог оболочек</string>
+    <string name="store_teaser_subtitle">18 проверенных GSI · 0 скачано</string>
+
+    <!-- Вкладка «Инструменты» -->
+    <string name="tools_header">Инструменты</string>
+    <string name="tools_storage_header">ХРАНИЛИЩЕ КОНТЕЙНЕРА</string>
+    <string name="btn_clean_temp">Очистить временные файлы</string>
+    <string name="tool_diag_title">Диагностика хоста</string>
+    <string name="tool_diag_sub">Проверка binderfs, pivot_root и разделов</string>
+    <string name="tool_export_title">Экспорт логов</string>
+    <string name="tool_export_sub">Сохранить архив в /sdcard/Download</string>
+    <string name="tool_wipe_title">Сброс данных гостя</string>
+    <string name="tool_wipe_sub">Очистить только guest_data (хост цел)</string>
+    <string name="tool_exit_title">Безопасный выход</string>
+    <string name="tool_exit_sub">Остановить контейнер и размонтировать</string>
+
+    <!-- Вкладка «Консоль» -->
+    <string name="console_header">Консоль</string>
+    <string name="btn_copy_log">Копировать</string>
+    <string name="btn_clear_log">Очистить</string>
+    <string name="btn_console_export">Экспорт</string>
 </resources>

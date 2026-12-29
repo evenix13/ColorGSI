@@ -4,131 +4,148 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:background="@drawable/item_card_bg"
-    android:orientation="vertical"
-    android:paddingLeft="14dp"
-    android:paddingTop="13dp"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingLeft="12dp"
+    android:paddingTop="14dp"
     android:paddingRight="14dp"
-    android:paddingBottom="13dp">
+    android:paddingBottom="14dp">
 
-    <!-- Заголовок и правый статус-бейдж -->
+    <!-- Вертикальная акцентная полоска категории (3dp) -->
+    <View
+        android:id="@+id/viewRomAccent"
+        android:layout_width="3dp"
+        android:layout_height="match_parent"
+        android:layout_marginEnd="12dp"
+        android:background="#38BDF8" />
+
+    <!-- Основное содержимое карточки -->
     <LinearLayout
-        android:layout_width="match_parent"
+        android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
+        android:layout_weight="1"
+        android:orientation="vertical">
 
-        <TextView
-            android:id="@+id/txtRomTitle"
-            android:layout_width="0dp"
+        <!-- Заголовок и правый статус-бейдж -->
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:text="PixelOS 17.0 (GApps)"
-            android:textColor="#F8FAFC"
-            android:textSize="15sp"
-            android:textStyle="bold" />
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
+            <TextView
+                android:id="@+id/txtRomTitle"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="PixelOS 17.0 (GApps)"
+                android:textColor="#F8FAFC"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/txtRomStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/pill_bg"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:paddingLeft="8dp"
+                android:paddingTop="3dp"
+                android:paddingRight="8dp"
+                android:paddingBottom="3dp"
+                android:singleLine="true"
+                android:text="~1.5 ГБ"
+                android:textColor="#94A3B8"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Краткое описание в 1-2 строки -->
         <TextView
-            android:id="@+id/txtRomStatus"
-            android:layout_width="wrap_content"
+            android:id="@+id/txtRomDesc"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:background="@drawable/pill_bg"
+            android:layout_marginTop="4dp"
             android:ellipsize="end"
-            android:maxLines="1"
-            android:paddingLeft="8dp"
-            android:paddingTop="3dp"
-            android:paddingRight="8dp"
-            android:paddingBottom="3dp"
-            android:singleLine="true"
-            android:text="~1.5 ГБ"
+            android:maxLines="2"
+            android:text="SDK 37 · 1-в-1 под ColorOS 17 · быстрая чистая система"
             android:textColor="#94A3B8"
-            android:textSize="11sp"
-            android:textStyle="bold" />
-    </LinearLayout>
+            android:textSize="12sp" />
 
-    <!-- Краткое описание в 1-2 строки -->
-    <TextView
-        android:id="@+id/txtRomDesc"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:ellipsize="end"
-        android:maxLines="2"
-        android:text="SDK 37 · 1-в-1 под ColorOS 17 · быстрая чистая система"
-        android:textColor="#94A3B8"
-        android:textSize="12sp" />
+        <!-- Нижний ряд тегов: Android / Рекомендуем + Вариант + Формат -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="9dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-    <!-- Нижний ряд тегов: Android / Рекомендуем + Вариант + Формат -->
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="9dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
+            <TextView
+                android:id="@+id/badgeRomAndroid"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/badge_recommended"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:paddingLeft="8dp"
+                android:paddingTop="2dp"
+                android:paddingRight="8dp"
+                android:paddingBottom="2dp"
+                android:singleLine="true"
+                android:text="★ A17 · SDK 37"
+                android:textColor="#38BDF8"
+                android:textSize="11sp"
+                android:textStyle="bold" />
 
+            <TextView
+                android:id="@+id/badgeRomVariant"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/badge_variant"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:paddingLeft="8dp"
+                android:paddingTop="2dp"
+                android:paddingRight="8dp"
+                android:paddingBottom="2dp"
+                android:singleLine="true"
+                android:text="GApps"
+                android:textColor="#CBD5E1"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/badgeRomExt"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/badge_variant"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:paddingLeft="8dp"
+                android:paddingTop="2dp"
+                android:paddingRight="8dp"
+                android:paddingBottom="2dp"
+                android:singleLine="true"
+                android:text=".img.xz"
+                android:textColor="#94A3B8"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <!-- Индикатор текущего выбранного образа -->
         <TextView
-            android:id="@+id/badgeRomAndroid"
+            android:id="@+id/txtRomSelectedHint"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:background="@drawable/badge_recommended"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:paddingLeft="8dp"
-            android:paddingTop="2dp"
-            android:paddingRight="8dp"
-            android:paddingBottom="2dp"
-            android:singleLine="true"
-            android:text="★ A17 · SDK 37"
+            android:layout_marginTop="7dp"
+            android:text="● Выбран сейчас"
             android:textColor="#38BDF8"
             android:textSize="11sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/badgeRomVariant"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
-            android:background="@drawable/badge_variant"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:paddingLeft="8dp"
-            android:paddingTop="2dp"
-            android:paddingRight="8dp"
-            android:paddingBottom="2dp"
-            android:singleLine="true"
-            android:text="GApps"
-            android:textColor="#CBD5E1"
-            android:textSize="11sp" />
-
-        <TextView
-            android:id="@+id/badgeRomExt"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
-            android:background="@drawable/badge_variant"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:paddingLeft="8dp"
-            android:paddingTop="2dp"
-            android:paddingRight="8dp"
-            android:paddingBottom="2dp"
-            android:singleLine="true"
-            android:text=".img.xz"
-            android:textColor="#94A3B8"
-            android:textSize="11sp" />
+            android:textStyle="bold"
+            android:visibility="gone" />
     </LinearLayout>
-
-    <!-- Индикатор текущего выбранного образа -->
-    <TextView
-        android:id="@+id/txtRomSelectedHint"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="7dp"
-        android:text="● Выбран сейчас"
-        android:textColor="#38BDF8"
-        android:textSize="11sp"
-        android:textStyle="bold"
-        android:visibility="gone" />
 </LinearLayout>
