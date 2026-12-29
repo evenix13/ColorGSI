@@ -583,6 +583,44 @@ for gapex in "$NEWROOT"/apex/*; do
     expose_missing_apex_apks "$gname"
 done
 
+# Фикс AppSearch (libicing.so): на Android 17 хоста библиотека переименована в libicing_anywhere.so,
+# а в linkerconfig хоста /apex/com.android.appsearch/${LIB} отсутствует в namespace.default.search.paths —
+# без этого AppSearchManagerService роняет system_server при разблокировке пользователя 0!
+APPSEARCH_LIB_DIR="$NEWROOT/apex/com.android.appsearch/lib64"
+if [ -d "$APPSEARCH_LIB_DIR" ]; then
+    if [ ! -e "$APPSEARCH_LIB_DIR/libicing.so" ] && [ -f "$APPSEARCH_LIB_DIR/libicing_anywhere.so" ]; then
+        rm -rf "$STAGE_DIR/appsearch_lib64"
+        mkdir -p "$STAGE_DIR/appsearch_lib64"
+        cp -a "$APPSEARCH_LIB_DIR"/. "$STAGE_DIR/appsearch_lib64/" 2>/dev/null || true
+        ln -sf libicing_anywhere.so "$STAGE_DIR/appsearch_lib64/libicing.so"
+        chmod 755 "$STAGE_DIR/appsearch_lib64" 2>/dev/null || true
+        if "$BB" mount --bind "$STAGE_DIR/appsearch_lib64" "$APPSEARCH_LIB_DIR" 2>/dev/null; then
+            "$BB" mount -o remount,ro,bind "$APPSEARCH_LIB_DIR" 2>/dev/null || true
+            log "OK [AppSearch]: создан алиас libicing.so -> libicing_anywhere.so в /apex/com.android.appsearch/lib64"
+        fi
+    fi
+fi
+
+# Добавляем /apex/com.android.appsearch/${LIB} в гостевой linkerconfig/ld.config.txt (строго в приватном namespace)
+if [ -r /linkerconfig/ld.config.txt ] && [ -f "$NEWROOT/linkerconfig/ld.config.txt" ]; then
+    GUEST_LD_CFG="$STAGE_DIR/guest_ld.config.txt"
+    if "$BB" awk '
+        { print }
+        $0 == "namespace.default.search.paths = /system/${LIB}" {
+            print "namespace.default.search.paths += /apex/com.android.appsearch/${LIB}"
+        }
+        $0 == "namespace.default.permitted.paths += /system_ext/${LIB}" {
+            print "namespace.default.permitted.paths += /apex/com.android.appsearch/${LIB}"
+        }
+    ' /linkerconfig/ld.config.txt > "$GUEST_LD_CFG" 2>/dev/null && [ -s "$GUEST_LD_CFG" ]; then
+        chmod 644 "$GUEST_LD_CFG" 2>/dev/null || true
+        if "$BB" mount --bind "$GUEST_LD_CFG" "$NEWROOT/linkerconfig/ld.config.txt" 2>/dev/null; then
+            "$BB" mount -o remount,ro,bind "$NEWROOT/linkerconfig/ld.config.txt" 2>/dev/null || true
+            log "OK [linkerconfig]: добавлен /apex/com.android.appsearch/\${LIB} в namespace.default"
+        fi
+    fi
+fi
+
 # Инъекция системного приложения «Back to ColorOS» прямо в лаунчер гостевого GSI
 BACK_APK="$STAGE_DIR/scripts/BackToColorOS.apk"
 [ -f "$BACK_APK" ] || BACK_APK="$BIN_DIR/BackToColorOS.apk"
