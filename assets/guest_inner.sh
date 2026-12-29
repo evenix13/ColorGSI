@@ -215,10 +215,23 @@ alloc_loop() {
 
 : > "$LOOPS_LIST" 2>/dev/null || true
 MOUNTED_GSI_APEX=0
+# Если SDK гостя == SDK хоста (например PixelOS 17 на ColorOS 17), берём хостовый com.android.tethering:
+# BPF-карты (/sys/fs/bpf/netd_shared, L4S и др.) загружены netbpfload хоста строго под ЕГО версию модуля,
+# иначе ConnectivityService падает с NPE в BpfNetMaps.setL4sEnabled.
+GUEST_SDK="$(sed -n 's/^ro.build.version.sdk=//p' "$ROOTFS_DIR/system/build.prop" 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
+HOST_SDK="$(getprop ro.build.version.sdk 2>/dev/null | tr -d '\r\n' || true)"
+USE_HOST_TETHERING=0
+if [ -n "$GUEST_SDK" ] && [ "$GUEST_SDK" = "$HOST_SDK" ] && [ -d /apex/com.android.tethering ]; then
+    USE_HOST_TETHERING=1
+    log "ИНФО: SDK гостя ($GUEST_SDK) == SDK хоста — используется хостовый com.android.tethering (совместимость BPF-карт)."
+fi
 if [ -d "$APEX_DIR" ]; then
     for img in "$APEX_DIR"/*.img; do
         [ -s "$img" ] || continue
         apex_name="$(basename "$img" .img)"
+        if [ "$USE_HOST_TETHERING" -eq 1 ] && [ "$apex_name" = "com.android.tethering" ]; then
+            continue
+        fi
         dest="$NEWROOT/apex/$apex_name"
         mkdir -p "$dest"
         loop_dev="$(alloc_loop || true)"
@@ -1034,6 +1047,11 @@ mkdir -p \
     /data/misc/credstore \
     /data/misc/vold \
     /data/misc/apexdata \
+    /data/misc/apexdata/com.android.tethering/netstats \
+    /data/misc/apexdata/com.android.wifi \
+    /data/misc/apexdata/com.android.permission \
+    /data/misc/apexdata/com.android.appsearch \
+    /data/misc/apexdata/com.android.art \
     /data/misc/profiles/cur/0 \
     /data/misc/profiles/ref \
     /data/dalvik-cache/arm64 \
@@ -1044,8 +1062,12 @@ mkdir -p \
     /data/misc_ce/0 /data/misc_de/0 /data/vendor_ce/0 /data/vendor_de/0 \
     /data/user /data/user_de/0 /data/data /data/anr /data/tombstones
 chmod 700 /data/misc/keystore /data/misc/gatekeeper /data/misc/credstore /data/misc/installd 2>/dev/null || true
-chmod 771 /data/app /data/dalvik-cache /data/dalvik-cache/arm64 /data/system /data/anr 2>/dev/null || true
+chmod 771 /data/app /data/dalvik-cache /data/dalvik-cache/arm64 /data/system /data/anr \
+    /data/misc/apexdata /data/misc/apexdata/com.android.tethering /data/misc/apexdata/com.android.tethering/netstats \
+    /data/misc/apexdata/com.android.wifi /data/misc/apexdata/com.android.permission \
+    /data/misc/apexdata/com.android.appsearch /data/misc/apexdata/com.android.art 2>/dev/null || true
 chown 1000:1000 /data/anr /data/system /data/system_ce/0 /data/system_de/0 2>/dev/null || true
+chown -R 1000:1000 /data/misc/apexdata 2>/dev/null || true
 if [ -x /system/bin/keystore2 ]; then
     /system/bin/keystore2 /data/misc/keystore > /data/local/tmp/gsi_keystore2.log 2>&1 &
     echo "$!" > /data/local/tmp/gsi_keystore2.pid

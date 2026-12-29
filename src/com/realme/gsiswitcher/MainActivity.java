@@ -469,7 +469,7 @@ public class MainActivity extends Activity {
         switchTab(TAB_HOME);
 
         trimUiConsoleLogIfOversized();
-        appendLog("=== ColorGSI v2.3.4 (OLED 4-Tab · " + hostDeviceLabel + " / " + hostOsName + ") ===");
+        appendLog("=== ColorGSI v2.3.6 (OLED 4-Tab · " + hostDeviceLabel + " / " + hostOsName + ") ===");
         appendLog("Изоляция: binder_bridge + приватный /data + VINTF-защита");
         updatePreparedBadgeUi();
         refreshPreflightIndicators(true);

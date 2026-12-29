@@ -112,14 +112,26 @@ extract_apex_payload() {
     for ap_dir in "$ROOTFS_DIR/system/apex" "$ROOTFS_DIR/system/system_ext/apex" "$ROOTFS_DIR/system/product/apex"; do
         [ -d "$ap_dir" ] || continue
         for prefix in com.android com.google.android; do
-            if [ -f "$ap_dir/${prefix}.${short_name}.capex" ]; then
-                src_capex="$ap_dir/${prefix}.${short_name}.capex"
-                break 2
-            fi
-            if [ -f "$ap_dir/${prefix}.${short_name}.apex" ]; then
-                src_apex="$ap_dir/${prefix}.${short_name}.apex"
-                break 2
-            fi
+            for cand in \
+                "$ap_dir/${prefix}.${short_name}.capex" \
+                "$ap_dir/${prefix}.${short_name}.release.capex" \
+                "$ap_dir/${prefix}.${short_name}_compressed.capex" \
+                "$ap_dir/${prefix}.${short_name}"@*.capex; do
+                if [ -f "$cand" ]; then
+                    src_capex="$cand"
+                    break 3
+                fi
+            done
+            for cand in \
+                "$ap_dir/${prefix}.${short_name}.apex" \
+                "$ap_dir/${prefix}.${short_name}.release.apex" \
+                "$ap_dir/${prefix}.${short_name}_compressed.apex" \
+                "$ap_dir/${prefix}.${short_name}"@*.apex; do
+                if [ -f "$cand" ]; then
+                    src_apex="$cand"
+                    break 3
+                fi
+            done
         done
     done
 
@@ -209,7 +221,7 @@ for d in \
     backup bbkcore cache dalvik-cache/arm64 data flyme incremental local/tmp \
     media/0/Android/data media/0/Android/obb media/0/Android/media \
     media/0/DCIM media/0/Download media/0/Documents media/0/Pictures/Screenshots \
-    misc/adb misc/apexdata misc/bluedroid misc/bluetooth misc/credstore misc/flyme \
+    misc/adb misc/apexdata misc/apexdata/com.android.tethering/netstats misc/bluedroid misc/bluetooth misc/credstore misc/flyme \
     misc/gatekeeper misc/installd misc/keystore misc/miui misc/net misc/nothing \
     misc/profiles/cur/0 misc/profiles/ref/0 misc/systemkeys misc/user/0 misc/vivo misc/vold misc/wifi \
     misc_ce/0 misc_de/0 miui property resource-cache rollback ss \
@@ -269,7 +281,8 @@ chmod 0771 "$GUEST_DATA_DIR" 2>/dev/null || true
 for d in \
     anr app app-staging dalvik-cache dalvik-cache/arm64 incremental property resource-cache rollback ss \
     system system_ce system_ce/0 system_de system_de/0 \
-    misc misc/profiles misc/profiles/cur misc/profiles/cur/0 misc/profiles/ref misc/profiles/ref/0 \
+    misc misc/apexdata misc/apexdata/com.android.tethering misc/apexdata/com.android.tethering/netstats \
+    misc/profiles misc/profiles/cur misc/profiles/cur/0 misc/profiles/ref misc/profiles/ref/0 \
     misc_ce misc_ce/0 misc_de misc_de/0 user user_de user_de/0 data; do
     chown 1000:1000 "$GUEST_DATA_DIR/$d" 2>/dev/null || true
     chmod 0771 "$GUEST_DATA_DIR/$d" 2>/dev/null || true
@@ -290,7 +303,8 @@ if command -v chcon >/dev/null 2>&1; then
     chcon u:object_r:system_data_file:s0 "$GUEST_DATA_DIR" 2>/dev/null || true
     for d in \
         system system_ce system_ce/0 system_de system_de/0 \
-        misc misc/profiles misc/profiles/cur misc/profiles/cur/0 misc/profiles/ref misc/profiles/ref/0 \
+        misc misc/apexdata misc/apexdata/com.android.tethering misc/apexdata/com.android.tethering/netstats \
+    misc/profiles misc/profiles/cur misc/profiles/cur/0 misc/profiles/ref misc/profiles/ref/0 \
         misc_ce misc_ce/0 misc_de misc_de/0 anr dalvik-cache local resource-cache app rollback incremental \
         user user_de user_de/0 data; do
         chcon u:object_r:system_data_file:s0 "$GUEST_DATA_DIR/$d" 2>/dev/null || true

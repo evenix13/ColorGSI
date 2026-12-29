@@ -95,6 +95,8 @@ The Android controller app is written in **pure Java** (zero AndroidX, Material 
 
 ---
 
+> Engineers/agents continuing this project: see [AGENT_HANDOFF.md](AGENT_HANDOFF.md).
+
 ## Project Structure
 
 ```text
