@@ -71,6 +71,7 @@ for pidfile in \
     "$STAGE_DIR/guest_data/local/tmp/gsi_container.pid" \
     "$STAGE_DIR/guest_data/local/tmp/gsi_zygote.pid" \
     "$STAGE_DIR/guest_data/local/tmp/gsi_bridge.pid" \
+    "$STAGE_DIR/guest_data/local/tmp/gsi_lmkd_stub.pid" \
     "$STAGE_DIR/guest_data/local/tmp/gsi_sm.pid" \
     "$STAGE_DIR/guest_data/local/tmp/gsi_hwsm.pid" \
     "$STAGE_DIR/guest_data/local/tmp/gsi_vsm.pid" \

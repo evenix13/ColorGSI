@@ -12,6 +12,7 @@ assets/zygote_exec
 assets/key_watchdog
 assets/binder_bridge
 assets/simg2img
+assets/lmkd_stub
 assets/BackToColorOS.apk
 
 # Logs & temporary files

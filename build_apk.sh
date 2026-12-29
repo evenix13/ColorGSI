@@ -151,6 +151,14 @@ strip "$PROJECT_DIR/assets/simg2img" 2>/dev/null || true
 chmod 755 "$PROJECT_DIR/assets/simg2img"
 file -b "$PROJECT_DIR/assets/simg2img"
 
+echo "[build] Компиляция $CC_BIN -static -O2 native/lmkd_stub.c -> assets/lmkd_stub"
+"$CC_BIN" -static -O2 -Wall -Wextra \
+    -o "$PROJECT_DIR/assets/lmkd_stub" \
+    "$PROJECT_DIR/native/lmkd_stub.c"
+strip "$PROJECT_DIR/assets/lmkd_stub" 2>/dev/null || true
+chmod 755 "$PROJECT_DIR/assets/lmkd_stub"
+file -b "$PROJECT_DIR/assets/lmkd_stub"
+
 echo "=== 3. Подготовка каталогов сборки и keystore ==="
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR/gen" "$BUILD_DIR/classes" "$BUILD_DIR/dex" \

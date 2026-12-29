@@ -206,16 +206,53 @@ fi
 echo "[prepare] Настройка изолированного гостевого /data в $GUEST_DATA_DIR..."
 for d in \
     adb anr apex app app-asec app-ephemeral app-lib app-private app-staging \
-    backup bbkcore cache dalvik-cache/arm64 data flyme incremental local/tmp media/0/Android \
+    backup bbkcore cache dalvik-cache/arm64 data flyme incremental local/tmp \
+    media/0/Android/data media/0/Android/obb media/0/Android/media \
     media/0/DCIM media/0/Download media/0/Documents media/0/Pictures/Screenshots \
     misc/adb misc/apexdata misc/bluedroid misc/bluetooth misc/credstore misc/flyme \
     misc/gatekeeper misc/installd misc/keystore misc/miui misc/net misc/nothing \
     misc/profiles/cur/0 misc/profiles/ref/0 misc/systemkeys misc/user/0 misc/vivo misc/vold misc/wifi \
     misc_ce/0 misc_de/0 miui property resource-cache rollback ss \
     system/theme system/theme_magic system/users/0 system_ce/0 system_de/0/spblob \
-    tombstones user/0 user_de/0 vcode vendor/hardware vendor_ce/0 vendor_de/0; do
+    tombstones user user_de/0 vcode vendor/hardware vendor_ce/0 vendor_de/0; do
     mkdir -p "$GUEST_DATA_DIR/$d"
 done
+
+# Гарантируем, что guest_data/data — реальный каталог, а guest_data/user/0 — ОТНОСИТЕЛЬНЫЙ симлинк ../data
+# (НЕ абсолютный /data/data, чтобы не ссылаться на хост и не ловить EXDEV в гостевом installd!)
+if [ -d "$GUEST_DATA_DIR/user/0" ] && [ ! -L "$GUEST_DATA_DIR/user/0" ]; then
+    echo "[prepare] Миграция каталога $GUEST_DATA_DIR/user/0 -> $GUEST_DATA_DIR/data + симлинк ../data..."
+    for uitem in "$GUEST_DATA_DIR/user/0"/* "$GUEST_DATA_DIR/user/0"/.*; do
+        ubase="$(basename "$uitem")"
+        case "$ubase" in .|..) continue ;; esac
+        [ -e "$uitem" ] || [ -L "$uitem" ] || continue
+        if [ ! -e "$GUEST_DATA_DIR/data/$ubase" ] && [ ! -L "$GUEST_DATA_DIR/data/$ubase" ]; then
+            mv "$uitem" "$GUEST_DATA_DIR/data/$ubase" 2>/dev/null || "$BB" cp -a "$uitem" "$GUEST_DATA_DIR/data/$ubase" 2>/dev/null || true
+        elif [ -d "$uitem" ] && [ ! -L "$uitem" ] && [ -d "$GUEST_DATA_DIR/data/$ubase" ] && [ ! -L "$GUEST_DATA_DIR/data/$ubase" ]; then
+            for sub in "$uitem"/* "$uitem"/.*; do
+                sbase="$(basename "$sub")"
+                case "$sbase" in .|..) continue ;; esac
+                [ -e "$sub" ] || [ -L "$sub" ] || continue
+                if [ ! -e "$GUEST_DATA_DIR/data/$ubase/$sbase" ] && [ ! -L "$GUEST_DATA_DIR/data/$ubase/$sbase" ]; then
+                    mv "$sub" "$GUEST_DATA_DIR/data/$ubase/$sbase" 2>/dev/null || "$BB" cp -a "$sub" "$GUEST_DATA_DIR/data/$ubase/$sbase" 2>/dev/null || true
+                fi
+            done
+        fi
+    done
+    if ! grep -q " $GUEST_DATA_DIR/user/0" /proc/mounts 2>/dev/null; then
+        rm -rf "$GUEST_DATA_DIR/user/0"
+    fi
+elif [ -L "$GUEST_DATA_DIR/user/0" ]; then
+    cur_u0_lnk="$(readlink "$GUEST_DATA_DIR/user/0" 2>/dev/null || true)"
+    if [ "$cur_u0_lnk" != "../data" ]; then
+        rm -f "$GUEST_DATA_DIR/user/0"
+    fi
+elif [ -e "$GUEST_DATA_DIR/user/0" ]; then
+    rm -f "$GUEST_DATA_DIR/user/0"
+fi
+if [ ! -L "$GUEST_DATA_DIR/user/0" ] && [ ! -e "$GUEST_DATA_DIR/user/0" ]; then
+    ln -s ../data "$GUEST_DATA_DIR/user/0"
+fi
 
 # Не предсоздаём каталоги SystemUI/Launcher3 с чужим UID 1000 — собственный гостевой installd
 # внутри изолированного контейнера сам создаст их с точными UID из PackageManagerService.
@@ -226,30 +263,45 @@ if [ -r /data/misc/adb/adb_keys ]; then
     chmod 640 "$GUEST_DATA_DIR/misc/adb/adb_keys" 2>/dev/null || true
 fi
 
-# Корректные владельцы и права доступа на критичные каталоги гостевого /data (system:system 0771)
+# Корректные владельцы и права доступа на структурные каталоги гостевого /data (НЕ рекурсивно поверх данных приложений!)
 chown 1000:1000 "$GUEST_DATA_DIR" 2>/dev/null || true
 chmod 0771 "$GUEST_DATA_DIR" 2>/dev/null || true
-for d in anr app app-staging dalvik-cache incremental property resource-cache rollback ss \
-         system system_ce system_de misc misc_ce misc_de user user_de; do
-    chown -R 1000:1000 "$GUEST_DATA_DIR/$d" 2>/dev/null || true
+for d in \
+    anr app app-staging dalvik-cache dalvik-cache/arm64 incremental property resource-cache rollback ss \
+    system system_ce system_ce/0 system_de system_de/0 \
+    misc misc/profiles misc/profiles/cur misc/profiles/cur/0 misc/profiles/ref misc/profiles/ref/0 \
+    misc_ce misc_ce/0 misc_de misc_de/0 user user_de user_de/0 data; do
+    chown 1000:1000 "$GUEST_DATA_DIR/$d" 2>/dev/null || true
     chmod 0771 "$GUEST_DATA_DIR/$d" 2>/dev/null || true
 done
+if [ ! -f "$GUEST_DATA_DIR/system/packages.list" ]; then
+    chown -R 1000:1000 "$GUEST_DATA_DIR/system" "$GUEST_DATA_DIR/system_ce" "$GUEST_DATA_DIR/system_de" 2>/dev/null || true
+fi
 chmod 0770 "$GUEST_DATA_DIR/cache" "$GUEST_DATA_DIR/misc/bluedroid" "$GUEST_DATA_DIR/misc/bluetooth" "$GUEST_DATA_DIR/misc/wifi" 2>/dev/null || true
 chmod 0700 "$GUEST_DATA_DIR/misc/installd" "$GUEST_DATA_DIR/misc/keystore" "$GUEST_DATA_DIR/misc/gatekeeper" "$GUEST_DATA_DIR/misc/credstore" 2>/dev/null || true
 chown 0:0 "$GUEST_DATA_DIR/misc/installd" "$GUEST_DATA_DIR/misc/keystore" "$GUEST_DATA_DIR/misc/gatekeeper" "$GUEST_DATA_DIR/misc/credstore" 2>/dev/null || true
-chmod 0777 "$GUEST_DATA_DIR/local/tmp" "$GUEST_DATA_DIR/data" 2>/dev/null || true
+chmod 0777 "$GUEST_DATA_DIR/local/tmp" 2>/dev/null || true
 chown 1002:1002 "$GUEST_DATA_DIR/misc/bluedroid" "$GUEST_DATA_DIR/misc/bluetooth" 2>/dev/null || true
 chown -R 1023:1023 "$GUEST_DATA_DIR/media" 2>/dev/null || true
 
-# Переразметка SELinux-контекстов внутри гостевого /data (без затрагивания хостового /data)
+# Переразметка SELinux-контекстов внутри гостевого /data (без рекурсии по misc и без перехода по симлинку user/0)
 echo "[prepare] Применение SELinux-меток в гостевом /data..."
 if command -v chcon >/dev/null 2>&1; then
     chcon u:object_r:system_data_file:s0 "$GUEST_DATA_DIR" 2>/dev/null || true
-    for d in system system_ce system_de misc misc_ce misc_de anr dalvik-cache local resource-cache app rollback incremental; do
-        chcon -R u:object_r:system_data_file:s0 "$GUEST_DATA_DIR/$d" 2>/dev/null || true
+    for d in \
+        system system_ce system_ce/0 system_de system_de/0 \
+        misc misc/profiles misc/profiles/cur misc/profiles/cur/0 misc/profiles/ref misc/profiles/ref/0 \
+        misc_ce misc_ce/0 misc_de misc_de/0 anr dalvik-cache local resource-cache app rollback incremental \
+        user user_de user_de/0 data; do
+        chcon u:object_r:system_data_file:s0 "$GUEST_DATA_DIR/$d" 2>/dev/null || true
     done
-    chcon u:object_r:system_data_file:s0 "$GUEST_DATA_DIR/user" "$GUEST_DATA_DIR/user/0" "$GUEST_DATA_DIR/user_de" "$GUEST_DATA_DIR/user_de/0" 2>/dev/null || true
-    chcon -R u:object_r:app_data_file:s0 "$GUEST_DATA_DIR/user/0"/* "$GUEST_DATA_DIR/user_de/0"/* "$GUEST_DATA_DIR/data" 2>/dev/null || true
+    if [ ! -f "$GUEST_DATA_DIR/system/packages.list" ]; then
+        chcon -R u:object_r:system_data_file:s0 "$GUEST_DATA_DIR/system" "$GUEST_DATA_DIR/system_ce" "$GUEST_DATA_DIR/system_de" 2>/dev/null || true
+    fi
+    for app_sub in "$GUEST_DATA_DIR/data"/* "$GUEST_DATA_DIR/user_de/0"/*; do
+        [ -d "$app_sub" ] && [ ! -L "$app_sub" ] || continue
+        chcon -R u:object_r:app_data_file:s0 "$app_sub" 2>/dev/null || true
+    done
     chcon -R u:object_r:dalvikcache_data_file:s0 "$GUEST_DATA_DIR/dalvik-cache" 2>/dev/null || true
     chcon -R u:object_r:bluetooth_data_file:s0 "$GUEST_DATA_DIR/misc/bluedroid" "$GUEST_DATA_DIR/misc/bluetooth" 2>/dev/null || true
     chcon -R u:object_r:apk_data_file:s0 "$GUEST_DATA_DIR/app" 2>/dev/null || true
@@ -257,7 +309,41 @@ if command -v chcon >/dev/null 2>&1; then
     chcon u:object_r:resourcecache_data_file:s0 "$GUEST_DATA_DIR/resource-cache" 2>/dev/null || true
 fi
 
-# Копирование нативных бинарников (zygote_exec, binder_bridge) и списка on-demand HAL внутрь stage
+# Самовосстановление UID уже существующих каталогов приложений и ART-профилей по packages.list
+if [ -r "$GUEST_DATA_DIR/system/packages.list" ]; then
+    HEALED_UIDS=0
+    while read -r pkg uid debug dir seinfo gids; do
+        [ -n "$pkg" ] || continue
+        [ "$pkg" = "com.android.sdksandbox" ] && continue
+        case "$dir" in null|none) continue ;; esac
+        case "$uid" in ''|*[!0-9]*) continue ;; esac
+        for target in \
+            "$GUEST_DATA_DIR/data/$pkg" \
+            "$GUEST_DATA_DIR/user_de/0/$pkg" \
+            "$GUEST_DATA_DIR/misc/profiles/cur/0/$pkg"; do
+            if [ -d "$target" ] && [ ! -L "$target" ]; then
+                cur_uid="$(stat -c %u "$target" 2>/dev/null || echo '')"
+                if [ -n "$cur_uid" ] && [ "$cur_uid" != "$uid" ]; then
+                    chown -R "${uid}:${uid}" "$target" 2>/dev/null || true
+                    chmod 700 "$target" 2>/dev/null || true
+                    if [ "$uid" -ge 10000 ]; then
+                        cache_gid=$((uid + 10000))
+                        for cdir in "$target/cache" "$target/code_cache"; do
+                            if [ -d "$cdir" ] && [ ! -L "$cdir" ]; then
+                                chown -R "${uid}:${cache_gid}" "$cdir" 2>/dev/null || true
+                                chmod 2771 "$cdir" 2>/dev/null || true
+                            fi
+                        done
+                    fi
+                    HEALED_UIDS=$((HEALED_UIDS + 1))
+                fi
+            fi
+        done
+    done < "$GUEST_DATA_DIR/system/packages.list"
+    [ "$HEALED_UIDS" -gt 0 ] && echo "[prepare] OK: восстановлены UID для $HEALED_UIDS существующих каталогов приложений/профилей."
+fi
+
+# Копирование нативных бинарников (zygote_exec, binder_bridge, lmkd_stub) и списка on-demand HAL внутрь stage
 # Сначала удаляем старые файлы (rm -f), чтобы избежать ошибки ETXTBSY при обновлении бинарников
 if [ -x "$SCRIPT_DIR/zygote_exec" ]; then
     rm -f "$BIN_DIR/zygote_exec"
@@ -278,6 +364,16 @@ if [ -x "$SCRIPT_DIR/binder_bridge" ]; then
 else
     echo "[prepare] ОШИБКА: бинарник $SCRIPT_DIR/binder_bridge не найден — изоляция невозможна!" >&2
     exit 1
+fi
+
+if [ -x "$SCRIPT_DIR/lmkd_stub" ]; then
+    rm -f "$BIN_DIR/lmkd_stub"
+    cp -f "$SCRIPT_DIR/lmkd_stub" "$BIN_DIR/lmkd_stub"
+    chmod 755 "$BIN_DIR/lmkd_stub"
+    chcon u:object_r:system_file:s0 "$BIN_DIR/lmkd_stub" 2>/dev/null || true
+    echo "[prepare] OK: гостевая заглушка lmkd_stub установлена в $BIN_DIR/lmkd_stub."
+else
+    echo "[prepare] ПРЕДУПРЕЖДЕНИЕ: бинарник $SCRIPT_DIR/lmkd_stub не найден."
 fi
 
 if [ -f "$SCRIPT_DIR/BackToColorOS.apk" ]; then
@@ -305,30 +401,50 @@ chmod 755 "$BIN_DIR/noop_true"
 echo "[prepare] Генерация вспомогательного скрипта fix_app_dirs.sh..."
 cat > "$BIN_DIR/fix_app_dirs.sh" <<'EOF'
 #!/system/bin/sh
-# Быстро создаёт отсутствующие и выравнивает UID/GID всех каталогов приложений по packages.list,
-# а также снимает бит записи (a-w) с .dex/.apk/.jar для стабильной работы ART на Android 14+.
+# Быстро создаёт отсутствующие и выравнивает UID/GID всех каталогов приложений и ART-профилей по packages.list
+# (с сохранением cache_gid = uid + 10000 на cache/code_cache), а также снимает бит записи (a-w) с .dex/.apk/.jar.
 
 PKGLIST="/data/system/packages.list"
 [ -r "$PKGLIST" ] || exit 0
 
 while read -r pkg uid debug dir seinfo gids; do
     [ -n "$pkg" ] || continue
+    [ "$pkg" = "com.android.sdksandbox" ] && continue
+    case "$dir" in null|none) continue ;; esac
     case "$uid" in ''|*[!0-9]*) continue ;; esac
 
-    for base in /data/user/0 /data/user_de/0; do
+    for base in /data/data /data/user_de/0; do
         target="$base/$pkg"
         if [ ! -d "$target" ]; then
-            mkdir -p "$target/cache" "$target/code_cache" "$target/files" "$target/databases" "$target/shared_prefs" 2>/dev/null || true
-            chown -R "${uid}:${uid}" "$target" 2>/dev/null || true
+            mkdir -p "$target" 2>/dev/null || true
+            chown "${uid}:${uid}" "$target" 2>/dev/null || true
             chmod 700 "$target" 2>/dev/null || true
         else
             cur_uid="$(stat -c %u "$target" 2>/dev/null || echo '')"
             if [ -n "$cur_uid" ] && [ "$cur_uid" != "$uid" ]; then
                 chown -R "${uid}:${uid}" "$target" 2>/dev/null || true
                 chmod 700 "$target" 2>/dev/null || true
+                if [ "$uid" -ge 10000 ]; then
+                    cache_gid=$((uid + 10000))
+                    for cdir in "$target/cache" "$target/code_cache"; do
+                        if [ -d "$cdir" ] && [ ! -L "$cdir" ]; then
+                            chown -R "${uid}:${cache_gid}" "$cdir" 2>/dev/null || true
+                            chmod 2771 "$cdir" 2>/dev/null || true
+                        fi
+                    done
+                fi
             fi
         fi
     done
+
+    prof="/data/misc/profiles/cur/0/$pkg"
+    if [ -d "$prof" ]; then
+        cur_puid="$(stat -c %u "$prof" 2>/dev/null || echo '')"
+        if [ -n "$cur_puid" ] && [ "$cur_puid" != "$uid" ]; then
+            chown -R "${uid}:${uid}" "$prof" 2>/dev/null || true
+            chmod 700 "$prof" 2>/dev/null || true
+        fi
+    fi
 
     for kind in data media obb; do
         ext="/data/media/0/Android/$kind/$pkg"
@@ -349,13 +465,13 @@ done
 EOF
 chmod 755 "$BIN_DIR/fix_app_dirs.sh"
 
-# Создание фонового скрипта ensure_app_storage.sh (замена неработающего в контейнере installd)
+# Создание фонового скрипта ensure_app_storage.sh (подстраховка гостевого installd по UID и профилям)
 echo "[prepare] Генерация фонового скрипта ensure_app_storage.sh..."
 cat > "$BIN_DIR/ensure_app_storage.sh" <<'EOF'
 #!/system/bin/sh
 # Фоновый сторож каталогов приложений: в первые 60 секунд загрузки проверяет packages.list
 # каждые 2 секунды (чтобы SystemUI и Launcher3 сразу получили свои реальные UID!),
-# затем каждые 15 секунд создаёт/выравнивает /data/user/0/<pkg> и /data/user_de/0/<pkg>.
+# затем каждые 15 секунд выравнивает /data/data/<pkg>, /data/user_de/0/<pkg> и /data/misc/profiles/cur/0/<pkg>.
 
 PID_FILE="/data/local/tmp/ensure_app_storage.pid"
 PKGLIST="/data/system/packages.list"
@@ -366,22 +482,42 @@ while true; do
     if [ -r "$PKGLIST" ]; then
         while read -r pkg uid debug dir seinfo gids; do
             [ -n "$pkg" ] || continue
+            [ "$pkg" = "com.android.sdksandbox" ] && continue
+            case "$dir" in null|none) continue ;; esac
             case "$uid" in ''|*[!0-9]*) continue ;; esac
 
-            for base in /data/user/0 /data/user_de/0; do
+            for base in /data/data /data/user_de/0; do
                 target="$base/$pkg"
                 if [ ! -d "$target" ]; then
-                    mkdir -p "$target/cache" "$target/code_cache" "$target/files" "$target/databases" "$target/shared_prefs" 2>/dev/null || true
-                    chown -R "${uid}:${uid}" "$target" 2>/dev/null || true
+                    mkdir -p "$target" 2>/dev/null || true
+                    chown "${uid}:${uid}" "$target" 2>/dev/null || true
                     chmod 700 "$target" 2>/dev/null || true
                 else
                     cur_uid="$(stat -c %u "$target" 2>/dev/null || echo '')"
                     if [ -n "$cur_uid" ] && [ "$cur_uid" != "$uid" ]; then
                         chown -R "${uid}:${uid}" "$target" 2>/dev/null || true
                         chmod 700 "$target" 2>/dev/null || true
+                        if [ "$uid" -ge 10000 ]; then
+                            cache_gid=$((uid + 10000))
+                            for cdir in "$target/cache" "$target/code_cache"; do
+                                if [ -d "$cdir" ] && [ ! -L "$cdir" ]; then
+                                    chown -R "${uid}:${cache_gid}" "$cdir" 2>/dev/null || true
+                                    chmod 2771 "$cdir" 2>/dev/null || true
+                                fi
+                            done
+                        fi
                     fi
                 fi
             done
+
+            prof="/data/misc/profiles/cur/0/$pkg"
+            if [ -d "$prof" ]; then
+                cur_puid="$(stat -c %u "$prof" 2>/dev/null || echo '')"
+                if [ -n "$cur_puid" ] && [ "$cur_puid" != "$uid" ]; then
+                    chown -R "${uid}:${uid}" "$prof" 2>/dev/null || true
+                    chmod 700 "$prof" 2>/dev/null || true
+                fi
+            fi
         done < "$PKGLIST"
     fi
     round=$((round + 1))

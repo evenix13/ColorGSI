@@ -202,9 +202,12 @@ if command -v logcat >/dev/null 2>&1; then
         trap '' HUP TERM
         logcat -v time \
             Zygote:V Zygote64:V AndroidRuntime:E SystemServer:I PackageManager:W ActivityManager:I \
-            SystemUI:W WindowManager:W DisplayManagerService:W linker:E art:W \
-            SurfaceFlinger:S AString:S libbinder.Parcel:S MediaCodecList:S ArtService:S Parcel:S '*:E' \
-            2>&1 | head -n 6000 > "$BOOT_LOGCAT_FILE"
+            Watchdog:I SystemUI:W WindowManager:W DisplayManagerService:W linker:E art:W \
+            SurfaceFlinger:S AString:S libbinder.Parcel:S MediaCodecList:S ArtService:S Parcel:S \
+            AudioSystem:S AudioSystem-JNI:S \
+            ANDR-PERF-LM:S HWCLightSensor:S RadioServiceIndication:S horae:S qsap_server:S \
+            bms_heating:S BTAudioLeAudioAIDL:S '*:E' \
+            2>&1 | head -n 25000 > "$BOOT_LOGCAT_FILE"
     ) </dev/null >/dev/null 2>&1 &
     echo "$!" > "$BOOT_LOGCAT_PID"
 fi
@@ -309,7 +312,17 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
     while [ "$tries" -lt 120 ]; do
         sleep 2
         tries=$((tries + 1))
-        SS_PID="$(pidof system_server 2>/dev/null | awk '{print $1}' || true)"
+        HOST_MNT_NS="$(readlink /proc/1/ns/mnt 2>/dev/null || true)"
+        SS_PID=""
+        if [ -n "$HOST_MNT_NS" ]; then
+            for cand_ss in $(pidof system_server 2>/dev/null || true); do
+                SS_MNT_NS="$(readlink "/proc/$cand_ss/ns/mnt" 2>/dev/null || true)"
+                if [ -n "$SS_MNT_NS" ] && [ "$SS_MNT_NS" != "$HOST_MNT_NS" ]; then
+                    SS_PID="$cand_ss"
+                    break
+                fi
+            done
+        fi
 
         # Как только system_server создал packages.list — сразу выравниваем UID каталогов (для SystemUI/Launcher3)
         if [ -n "$SS_PID" ] && [ "$fixed_once" -eq 0 ] && [ -s "$STAGE_DIR/guest_data/system/packages.list" ]; then
@@ -324,8 +337,11 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
             && ! pidof zygote64 >/dev/null 2>&1 \
             && ! pidof surfaceflinger >/dev/null 2>&1; then
             echo "$(date '+%F %T') [activator] ВНИМАНИЕ: контейнер завершился досрочно (проверьте gsi_bridge.log и gsi_inner.log)!" >> "$ACT_LOG"
-            for glog in gsi_bridge.log gsi_installd.log gsi_sm.log gsi_keystore2.log gsi_inner.log; do
-                [ -f "$STAGE_DIR/guest_data/local/tmp/$glog" ] && cp -f "$STAGE_DIR/guest_data/local/tmp/$glog" "/data/local/tmp/$glog" 2>/dev/null || true
+            for glog in gsi_bridge.log gsi_lmkd_stub.log gsi_installd.log gsi_sm.log gsi_keystore2.log gsi_inner.log; do
+                if [ -f "$STAGE_DIR/guest_data/local/tmp/$glog" ]; then
+                    cp -f "$STAGE_DIR/guest_data/local/tmp/$glog" "/data/local/tmp/$glog" 2>/dev/null || true
+                    chmod 644 "/data/local/tmp/$glog" 2>/dev/null || true
+                fi
             done
             exit 1
         fi
@@ -335,7 +351,7 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
             Z_PID="$(pidof zygote64 2>/dev/null || pidof app_process64 2>/dev/null || echo none)"
             SF_PID="$(pidof surfaceflinger 2>/dev/null || echo none)"
             SUI_PID="$(pidof com.android.systemui 2>/dev/null || echo none)"
-            echo "$(date '+%F %T') [activator] Тик $tries/90: zygote=$Z_PID, system_server=${SS_PID:-none}, systemui=$SUI_PID, sf=$SF_PID" >> "$ACT_LOG"
+            echo "$(date '+%F %T') [activator] Тик $tries/120: zygote=$Z_PID, system_server=${SS_PID:-none}, systemui=$SUI_PID, sf=$SF_PID" >> "$ACT_LOG"
         fi
 
         if [ -n "$SS_PID" ]; then
@@ -376,6 +392,8 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
 
                 # Выполняем команды внутри гостя с ЕГО собственным BOOTCLASSPATH (а не хостовым ColorOS 17!)
                 "$BB" nsenter -t "$SS_PID" -m /system/bin/sh -c '
+                    [ -f /data/local/tmp/gsi_bridge_ready ] || exit 1
+                    [ -z "$(ls -A /dev/block 2>/dev/null)" ] || exit 1
                     if [ -s /data/local/tmp/gsi_classpath.rc ]; then
                         while read -r kw k v; do
                             [ "$kw" = "export" ] && [ -n "$k" ] && [ -n "$v" ] && export "$k=$v"
@@ -389,9 +407,12 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                     /system/bin/cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural 2>/dev/null || true
                     /system/bin/settings put secure navigation_mode 2 2>/dev/null || true
                     /system/bin/settings put global adb_enabled 1 2>/dev/null || true
+                    /system/bin/locksettings set-disabled true 2>/dev/null || true
+                    /system/bin/wm dismiss-keyguard 2>/dev/null || true
                     /system/bin/input keyevent 224 2>/dev/null || true
                     /system/bin/input keyevent 82 2>/dev/null || true
                     /system/bin/am unlock-user 0 2>/dev/null || true
+                    sleep 1
                     /system/bin/am start -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null || true
                     /system/bin/sm mount "emulated;0" 2>/dev/null || true
                 ' 2>/dev/null || true
@@ -399,6 +420,10 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
 
                 # Спустя 10 секунд сохраняем снимок окон, подсветки, процессов и свежих ошибок SystemUI/Launcher
                 sleep 10
+                if [ -f "$STAGE_DIR/guest_data/local/tmp/gsi_bridge.log" ]; then
+                    cp -f "$STAGE_DIR/guest_data/local/tmp/gsi_bridge.log" /data/local/tmp/gsi_bridge.log 2>/dev/null || true
+                    chmod 644 /data/local/tmp/gsi_bridge.log 2>/dev/null || true
+                fi
                 {
                     echo "=== $(date '+%F %T') HOME DIAGNOSTICS ==="
                     if [ -n "${BL_DIR:-}" ] && [ -d "$BL_DIR" ]; then
@@ -407,11 +432,11 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                         echo "Backlight: N/A"
                     fi
                     echo "--- Key processes ---"
-                    ps -A 2>/dev/null | grep -E 'zygote|system_server|surfaceflinger|systemui|launcher|trebuchet|nexuslauncher|miui\.home|bbk\.launcher|flyme\.launcher|nothing|settings|installd|binder_bridge' || true
+                    ps -A 2>/dev/null | grep -E 'zygote|system_server|surfaceflinger|systemui|launcher|trebuchet|nexuslauncher|miui\.home|bbk\.launcher|flyme\.launcher|nothing|settings|installd|binder_bridge|lmkd_stub' || true
                     echo "--- Focused windows ---"
                     "$BB" nsenter -t "$SS_PID" -m /system/bin/dumpsys window windows 2>/dev/null | grep -E 'Window #|mCurrentFocus|mFocusedApp|mStatusBar|isOnScreen|mViewVisibility' | head -n 60 || true
                     echo "--- Recent crashes / ActivityManager / SystemUI ---"
-                    logcat -d -v time AndroidRuntime:E SystemUI:W ActivityManager:I WindowManager:W '*:E' ArtService:S Parcel:S SurfaceFlinger:S 2>/dev/null | tail -n 120 || true
+                    logcat -d -v time AndroidRuntime:E SystemUI:W ActivityManager:I WindowManager:W '*:E' ArtService:S Parcel:S SurfaceFlinger:S AudioSystem:S AudioSystem-JNI:S ANDR-PERF-LM:S bms_heating:S HWCLightSensor:S RadioServiceIndication:S horae:S qsap_server:S BTAudioLeAudioAIDL:S 2>/dev/null | tail -n 120 || true
                 } > "$DIAG_LOG" 2>&1
 
                 # Останавливаем фоновый сбор boot logcat после снимка
@@ -424,6 +449,10 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
             fi
         fi
     done
+    if [ -f "$STAGE_DIR/guest_data/local/tmp/gsi_bridge.log" ]; then
+        cp -f "$STAGE_DIR/guest_data/local/tmp/gsi_bridge.log" /data/local/tmp/gsi_bridge.log 2>/dev/null || true
+        chmod 644 /data/local/tmp/gsi_bridge.log 2>/dev/null || true
+    fi
     echo "$(date '+%F %T') [activator] Таймаут ожидания WindowManager (240 с). Проверьте $BOOT_LOGCAT_FILE." >> "$ACT_LOG"
 ) </dev/null >/dev/null 2>&1 &
 echo "$!" > "$ACTIVATOR_PID_FILE"

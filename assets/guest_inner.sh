@@ -399,7 +399,7 @@ elif [ -d "$NEWROOT/product" ] && [ ! -L "$NEWROOT/product" ]; then
     bind_host_subapex /product/apex "$ROOTFS_DIR/product" "$NEWROOT/product"
 fi
 
-# Проброс APK из гостевых APEX, которых нет в хостовом apexd ColorOS 17 (com.android.bt, com.android.nfcservices):
+# Проброс APK из гостевых APEX, которых нет в хостовом apexd ColorOS 17 (например, com.android.bt):
 # хостовый apexd не сообщает PackageManagerService про com.android.bt, из-за чего пропадает com.android.bluetooth
 # и BluetoothManagerService роняет system_server ("No services can handle intent android.bluetooth.IBluetooth").
 # Подключаем такие APK (+ их .so в lib/arm64) в /system/system_ext/{app,priv-app} через лёгкую tmpfs-обёртку.
@@ -430,12 +430,20 @@ ensure_writable_sysdir() {
 
 expose_missing_apex_apks() {
     apex_name="$1"
+    case "$apex_name" in
+        com.android.nfcservices|com.android.nfc|com.google.android.nfcservices|com.google.android.nfc)
+            log "ИНФО: пропуск APEX $apex_name (не требуется для запуска и требует APEX-подпись)"
+            return 0
+            ;;
+    esac
     apex_root="$NEWROOT/apex/$apex_name"
     # Пропускаем, если этот APEX есть у хоста (тогда apexd сам передаст его в PackageManagerService)
     [ -d "/apex/$apex_name" ] && return 0
     [ -d "$apex_root" ] || return 0
 
-    for bucket in app priv-app; do
+    chosen_bp=""
+    chosen_rp=""
+    for bucket in priv-app app; do
         [ -d "$apex_root/$bucket" ] || continue
         for app_dir in "$apex_root/$bucket"/*; do
             [ -d "$app_dir" ] || continue
@@ -460,6 +468,10 @@ expose_missing_apex_apks() {
                     src_bucket="$ROOTFS_DIR/$bp/$bucket"
                     dst_bucket="$NEWROOT/$bp/$bucket"
                     rel_bucket="$rp/$bucket"
+                    if [ -z "$chosen_bp" ]; then
+                        chosen_bp="$bp"
+                        chosen_rp="$rp"
+                    fi
                     break
                 fi
             done
@@ -486,6 +498,81 @@ expose_missing_apex_apks() {
             fi
         done
     done
+
+    # Пробрасываем etc/permissions/*.xml и etc/sysconfig/*.xml из этого гостевого APEX строго в тот же раздел ($chosen_bp),
+    # чтобы Android SystemConfig корректно сопоставил <privapp-permissions> с APK (например, com.android.bluetooth)
+    for etc_sub in permissions sysconfig; do
+        [ -d "$apex_root/etc/$etc_sub" ] || continue
+        has_xml=0
+        for xprobe in "$apex_root/etc/$etc_sub"/*.xml; do
+            if [ -f "$xprobe" ]; then
+                has_xml=1
+                break
+            fi
+        done
+        [ "$has_xml" -eq 1 ] || continue
+
+        dst_etc=""
+        rel_etc=""
+        etc_ready=0
+        if [ -n "$chosen_bp" ]; then
+            if [ -d "$ROOTFS_DIR/$chosen_bp/etc/$etc_sub" ] && [ -d "$NEWROOT/$chosen_bp/etc/$etc_sub" ]; then
+                if ensure_writable_sysdir "$ROOTFS_DIR/$chosen_bp/etc/$etc_sub" "$NEWROOT/$chosen_bp/etc/$etc_sub"; then
+                    dst_etc="$NEWROOT/$chosen_bp/etc/$etc_sub"
+                    rel_etc="$chosen_rp/etc/$etc_sub"
+                    etc_ready=1
+                fi
+            elif [ -d "$ROOTFS_DIR/$chosen_bp/etc" ] && [ -d "$NEWROOT/$chosen_bp/etc" ]; then
+                if ensure_writable_sysdir "$ROOTFS_DIR/$chosen_bp/etc" "$NEWROOT/$chosen_bp/etc"; then
+                    mkdir -p "$NEWROOT/$chosen_bp/etc/$etc_sub"
+                    chmod 755 "$NEWROOT/$chosen_bp/etc/$etc_sub" 2>/dev/null || true
+                    dst_etc="$NEWROOT/$chosen_bp/etc/$etc_sub"
+                    rel_etc="$chosen_rp/etc/$etc_sub"
+                    etc_ready=1
+                fi
+            fi
+        fi
+
+        if [ "$etc_ready" -ne 1 ]; then
+            for base_pair in "system/system_ext:/system_ext" "system/product:/product" "system_ext:/system_ext" "product:/product" "system:/system"; do
+                bp="${base_pair%%:*}"
+                rp="${base_pair##*:}"
+                if [ -d "$ROOTFS_DIR/$bp/etc/$etc_sub" ] && [ -d "$NEWROOT/$bp/etc/$etc_sub" ]; then
+                    if ensure_writable_sysdir "$ROOTFS_DIR/$bp/etc/$etc_sub" "$NEWROOT/$bp/etc/$etc_sub"; then
+                        dst_etc="$NEWROOT/$bp/etc/$etc_sub"
+                        rel_etc="$rp/etc/$etc_sub"
+                        etc_ready=1
+                        break
+                    fi
+                elif [ -d "$ROOTFS_DIR/$bp/etc" ] && [ -d "$NEWROOT/$bp/etc" ]; then
+                    if ensure_writable_sysdir "$ROOTFS_DIR/$bp/etc" "$NEWROOT/$bp/etc"; then
+                        mkdir -p "$NEWROOT/$bp/etc/$etc_sub"
+                        chmod 755 "$NEWROOT/$bp/etc/$etc_sub" 2>/dev/null || true
+                        dst_etc="$NEWROOT/$bp/etc/$etc_sub"
+                        rel_etc="$rp/etc/$etc_sub"
+                        etc_ready=1
+                        break
+                    fi
+                fi
+            done
+        fi
+
+        if [ "$etc_ready" -eq 1 ] && [ -n "$dst_etc" ]; then
+            xml_exposed=0
+            for xml_src in "$apex_root/etc/$etc_sub"/*.xml; do
+                [ -f "$xml_src" ] || continue
+                xml_dst="$dst_etc/apex_${apex_name}_$(basename "$xml_src")"
+                [ -e "$xml_dst" ] && continue
+                touch "$xml_dst"
+                "$BB" mount --bind "$xml_src" "$xml_dst" 2>/dev/null || cp -f "$xml_src" "$xml_dst" 2>/dev/null || true
+                chmod 644 "$xml_dst" 2>/dev/null || true
+                xml_exposed=$((xml_exposed + 1))
+            done
+            if [ "$xml_exposed" -gt 0 ]; then
+                log "OK: проброшено $xml_exposed XML из гостевого APEX ($apex_name/etc/$etc_sub) -> $rel_etc"
+            fi
+        fi
+    done
 }
 
 # Пробрасываем APK из ВСЕХ гостевых APEX, которых нет в хостовом /apex/ ColorOS 17
@@ -497,8 +584,8 @@ for gapex in "$NEWROOT"/apex/*; do
 done
 
 # Инъекция системного приложения «Back to ColorOS» прямо в лаунчер гостевого GSI
-BACK_APK="$BIN_DIR/BackToColorOS.apk"
-[ -f "$BACK_APK" ] || BACK_APK="$STAGE_DIR/scripts/BackToColorOS.apk"
+BACK_APK="$STAGE_DIR/scripts/BackToColorOS.apk"
+[ -f "$BACK_APK" ] || BACK_APK="$BIN_DIR/BackToColorOS.apk"
 if [ -f "$BACK_APK" ]; then
     for base_pair in "system/system_ext:/system_ext" "system/product:/product" "system_ext:/system_ext" "product:/product" "system:/system"; do
         bp="${base_pair%%:*}"
@@ -548,7 +635,16 @@ for rp_cand in \
         break
     fi
 done
-for helper in zygote_exec binder_bridge lazy_services.txt noop_true fix_app_dirs.sh ensure_app_storage.sh; do
+for helper in zygote_exec binder_bridge lmkd_stub; do
+    src_helper="$STAGE_DIR/scripts/$helper"
+    [ -f "$src_helper" ] || src_helper="$BIN_DIR/$helper"
+    if [ -f "$src_helper" ]; then
+        rm -f "$NEWROOT/data/local/tmp/gsi_bin/$helper"
+        cp -f "$src_helper" "$NEWROOT/data/local/tmp/gsi_bin/$helper"
+        chmod 755 "$NEWROOT/data/local/tmp/gsi_bin/$helper"
+    fi
+done
+for helper in lazy_services.txt noop_true fix_app_dirs.sh ensure_app_storage.sh; do
     if [ -f "$BIN_DIR/$helper" ]; then
         rm -f "$NEWROOT/data/local/tmp/gsi_bin/$helper"
         cp -f "$BIN_DIR/$helper" "$NEWROOT/data/local/tmp/gsi_bin/$helper"
@@ -645,6 +741,24 @@ for bad_sock in uncrypt vold cryptd installd recovery otapreopt; do
 done
 log "OK [БЕЗОПАСНОСТЬ]: /dev/block пуст, опасные сокеты хоста отсутствуют, /cache и /metadata изолированы."
 
+# Запуск гостевой заглушки lmkd_stub (устраняет 15–24 с зависания блокировки ActivityManager и Watchdog kill)
+if [ -x /data/local/tmp/gsi_bin/lmkd_stub ]; then
+    rm -f /dev/socket/lmkd 2>/dev/null || true
+    /data/local/tmp/gsi_bin/lmkd_stub /dev/socket/lmkd > /data/local/tmp/gsi_lmkd_stub.log 2>&1 &
+    LMKD_PID="$!"
+    echo "$LMKD_PID" > /data/local/tmp/gsi_lmkd_stub.pid
+    li=0
+    while [ ! -S /dev/socket/lmkd ] && kill -0 "$LMKD_PID" 2>/dev/null && [ "$li" -lt 10 ]; do
+        "$BB" usleep 200000 2>/dev/null || sleep 1
+        li=$((li + 1))
+    done
+    if [ -S /dev/socket/lmkd ]; then
+        log "OK: гостевой lmkd_stub запущен (PID=$LMKD_PID, /dev/socket/lmkd готов)."
+    else
+        log "ПРЕДУПРЕЖДЕНИЕ: гостевой lmkd_stub запущен (PID=$LMKD_PID), но /dev/socket/lmkd не появился."
+    fi
+fi
+
 # ПРОВЕРКА ИЗОЛЯЦИИ №2 (ОБЯЗАТЕЛЬНАЯ, БЕЗ ОТКАТА НА ОБЩИЙ BINDER ХОСТА!):
 # Поднимаем собственный приватный экземпляр binderfs + binder_bridge + гостевой servicemanager.
 # Хостовые vold, installd, artd, keystore2, gatekeeperd, weaver, recovery физически недоступны гостю!
@@ -656,6 +770,7 @@ LAZY_FILE="/data/local/tmp/gsi_bin/lazy_services.txt"
 
 if [ ! -x "$BRIDGE_BIN" ]; then
     log "ФАТАЛЬНО [БЕЗОПАСНОСТЬ]: $BRIDGE_BIN отсутствует! Запуск без изоляции binder ЗАПРЕЩЁН."
+    [ -n "${LMKD_PID:-}" ] && kill -9 "$LMKD_PID" 2>/dev/null || true
     exit 1
 fi
 
@@ -663,13 +778,19 @@ mkdir -p "$BINDER_PRIV"
 rm -f "$BRIDGE_READY"
 if ! "$BB" mount -t binder binder "$BINDER_PRIV" 2>/dev/null; then
     log "ФАТАЛЬНО [БЕЗОПАСНОСТЬ]: ядро отклонило mount -t binder (приватный binderfs)! Отмена запуска."
+    [ -n "${LMKD_PID:-}" ] && kill -9 "$LMKD_PID" 2>/dev/null || true
     exit 1
 fi
 chmod 666 "$BINDER_PRIV/binder" "$BINDER_PRIV/hwbinder" "$BINDER_PRIV/vndbinder" 2>/dev/null || true
+chmod 0771 /data 2>/dev/null || true
+chmod 755 /data/local "$BINDER_PRIV" /data/local/tmp/gsi_bin 2>/dev/null || true
+chmod 1777 /data/local/tmp 2>/dev/null || chmod 777 /data/local/tmp 2>/dev/null || true
+[ -f "$LAZY_FILE" ] && chmod 644 "$LAZY_FILE" 2>/dev/null || true
 
 # Запускаем binder_bridge ДО перекрытия /dev/binderfs/*, чтобы мост открыл HOST binder и GUEST $BINDER_PRIV/binder
 HOST_BINDER="/dev/binderfs/binder"
 [ -e "$HOST_BINDER" ] || HOST_BINDER="/dev/binder"
+rm -f /data/local/tmp/gsi_bridge.log
 if [ -f "$LAZY_FILE" ]; then
     "$BRIDGE_BIN" "$HOST_BINDER" "$BINDER_PRIV/binder" "$BRIDGE_READY" "$LAZY_FILE" > /data/local/tmp/gsi_bridge.log 2>&1 &
 else
@@ -677,7 +798,23 @@ else
 fi
 BRIDGE_PID="$!"
 echo "$BRIDGE_PID" > /data/local/tmp/gsi_bridge.pid
-sleep 1
+# Ждём, пока binder_bridge откроет хостовый binder (строка "host context:"), до его перекрытия приватным binderfs
+bhi=0
+while [ "$bhi" -lt 25 ]; do
+    if grep -q "host context:" /data/local/tmp/gsi_bridge.log 2>/dev/null; then
+        break
+    fi
+    if ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
+        break
+    fi
+    "$BB" usleep 200000 2>/dev/null || sleep 1
+    bhi=$((bhi + 1))
+done
+if ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
+    log "ФАТАЛЬНО [БЕЗОПАСНОСТЬ]: binder_bridge завершился до инициализации host context (см. /data/local/tmp/gsi_bridge.log)!"
+    [ -n "${LMKD_PID:-}" ] && kill -9 "$LMKD_PID" 2>/dev/null || true
+    exit 1
+fi
 
 # Перекрываем системный binder и hwbinder нашим приватным binderfs.
 # ВАЖНО: /dev/binderfs/vndbinder ОСТАВЛЯЕМ ХОСТОВЫМ, т.к. там работают исключительно
@@ -707,6 +844,7 @@ done
 if [ "$BINDER_MOUNTED" -ne 1 ] || [ "$BINDER_FAILED" -ne 0 ]; then
     log "ФАТАЛЬНО [БЕЗОПАСНОСТЬ]: не удалось надёжно перекрыть все узлы /dev/binderfs/binder и /dev/binder приватным binderfs! Отмена запуска."
     kill -9 "$BRIDGE_PID" 2>/dev/null || true
+    [ -n "${LMKD_PID:-}" ] && kill -9 "$LMKD_PID" 2>/dev/null || true
     exit 1
 fi
 
@@ -731,29 +869,70 @@ if [ ! -f "$BRIDGE_READY" ]; then
     log "ФАТАЛЬНО [БЕЗОПАСНОСТЬ]: binder_bridge не вышел на готовность (см. /data/local/tmp/gsi_bridge.log)!"
     log "Откат на общий binder хоста ЗАПРЕЩЁН. Завершаем контейнер без запуска zygote."
     kill -9 "$BRIDGE_PID" "$SM_PID" 2>/dev/null || true
+    [ -n "${LMKD_PID:-}" ] && kill -9 "$LMKD_PID" 2>/dev/null || true
     exit 1
 fi
 log "OK [БЕЗОПАСНОСТЬ]: приватный binderfs + binder_bridge активны ($(grep 'sync:' /data/local/tmp/gsi_bridge.log 2>/dev/null | tail -n 1 || echo ready))."
 
-# Настройка /data_mirror и /data/data для изоляции процессов Zygote
-log "Настройка /data_mirror и /data/data..."
-mkdir -p /data/user/0 /data/user_de/0 /data/data /data/misc/profiles/cur /data/misc/profiles/ref
-"$BB" mount --bind /data/user/0 /data/data 2>/dev/null || true
-"$BB" mount -t tmpfs tmpfs /data_mirror 2>/dev/null || true
-mkdir -p /data_mirror/data_de/null/0 /data_mirror/data_ce/null/0 /data_mirror/cur_profiles /data_mirror/ref_profiles
+# Настройка /data_mirror и /data/data (относительный симлинк /data/user/0 -> ../data вместо bind-mount,
+# чтобы исключить ошибку EXDEV Cross-device link в гостевом installd)
+log "Настройка /data_mirror и /data/data (/data/user/0 -> ../data)..."
+mkdir -p /data/user /data/user_de/0 /data/data /data/misc_ce/0 /data/misc_de/0 /data/misc/profiles/cur /data/misc/profiles/ref
+chown 1000:1000 /data/data /data/user 2>/dev/null || true
+chmod 0771 /data/data /data/user 2>/dev/null || true
+
+if [ -d /data/user/0 ] && [ ! -L /data/user/0 ]; then
+    log "Миграция содержимого каталога /data/user/0 -> /data/data..."
+    for uitem in /data/user/0/* /data/user/0/.*; do
+        ubase="$(basename "$uitem")"
+        case "$ubase" in .|..) continue ;; esac
+        [ -e "$uitem" ] || [ -L "$uitem" ] || continue
+        if [ ! -e "/data/data/$ubase" ] && [ ! -L "/data/data/$ubase" ]; then
+            mv "$uitem" "/data/data/$ubase" 2>/dev/null || "$BB" cp -a "$uitem" "/data/data/$ubase" 2>/dev/null || true
+        elif [ -d "$uitem" ] && [ ! -L "$uitem" ] && [ -d "/data/data/$ubase" ] && [ ! -L "/data/data/$ubase" ]; then
+            for sub in "$uitem"/* "$uitem"/.*; do
+                sbase="$(basename "$sub")"
+                case "$sbase" in .|..) continue ;; esac
+                [ -e "$sub" ] || [ -L "$sub" ] || continue
+                if [ ! -e "/data/data/$ubase/$sbase" ] && [ ! -L "/data/data/$ubase/$sbase" ]; then
+                    mv "$sub" "/data/data/$ubase/$sbase" 2>/dev/null || "$BB" cp -a "$sub" "/data/data/$ubase/$sbase" 2>/dev/null || true
+                fi
+            done
+        fi
+    done
+    rm -rf /data/user/0
+elif [ -L /data/user/0 ]; then
+    cur_u0_lnk="$(readlink /data/user/0 2>/dev/null || true)"
+    if [ "$cur_u0_lnk" != "../data" ]; then
+        rm -f /data/user/0
+    fi
+elif [ -e /data/user/0 ]; then
+    rm -f /data/user/0
+fi
+if [ ! -L /data/user/0 ]; then
+    ln -s ../data /data/user/0
+fi
+
+"$BB" mount -t tmpfs -o mode=755 tmpfs /data_mirror 2>/dev/null || true
+mkdir -p /data_mirror/data_de/null/0 /data_mirror/data_ce/null/0 \
+    /data_mirror/misc_ce/null/0 /data_mirror/misc_de/null/0 \
+    /data_mirror/cur_profiles /data_mirror/ref_profiles
 chmod -R 777 /data_mirror
 "$BB" mount --bind /data/user_de/0 /data_mirror/data_de/null/0 2>/dev/null || true
-"$BB" mount --bind /data/user/0 /data_mirror/data_ce/null/0 2>/dev/null || true
+"$BB" mount --bind /data/data /data_mirror/data_ce/null/0 2>/dev/null || true
+"$BB" mount --bind /data/misc_ce/0 /data_mirror/misc_ce/null/0 2>/dev/null || true
+"$BB" mount --bind /data/misc_de/0 /data_mirror/misc_de/null/0 2>/dev/null || true
 "$BB" mount --bind /data/misc/profiles/cur /data_mirror/cur_profiles 2>/dev/null || true
 "$BB" mount --bind /data/misc/profiles/ref /data_mirror/ref_profiles 2>/dev/null || true
 
-# Настройка эмулируемого хранилища /storage/emulated/0 и /mnt/{user,installer,androidwritable}
-log "Настройка /storage/emulated/0 и /mnt/user..."
-mkdir -p /data/media/0/Android /data/media/0/Download /data/media/0/DCIM /data/media/0/Documents /data/media/0/Pictures/Screenshots
+# Настройка эмулируемого хранилища /storage/emulated/0 и полного дерева /mnt (Android 15/16/17 Zygote MountEmulatedStorage)
+log "Настройка /storage/emulated/0 и /mnt/{expand,runtime,user,installer,androidwritable,pass_through}..."
+mkdir -p /data/media/0/Android/data /data/media/0/Android/obb /data/media/0/Android/media \
+    /data/media/0/Download /data/media/0/DCIM /data/media/0/Documents /data/media/0/Pictures/Screenshots
 chown -R 1023:1023 /data/media 2>/dev/null || true
 chmod -R 775 /data/media 2>/dev/null || true
 
-"$BB" mount -t tmpfs tmpfs /storage 2>/dev/null || true
+"$BB" mount -t tmpfs -o mode=755 tmpfs /storage 2>/dev/null || true
 mkdir -p /storage/emulated/0 /storage/self
 "$BB" mount --bind /data/media/0 /storage/emulated/0 2>/dev/null || true
 ln -sf /storage/emulated/0 /storage/self/primary 2>/dev/null || true
@@ -765,12 +944,32 @@ chmod 777 /data/local/tmp/gsi_return 2>/dev/null || true
 printf '%s\n%s\n' "$HOST_OS_NAME" "$HOST_DEV_SUBTITLE" > /data/local/tmp/gsi_return/host_info.txt
 chmod 644 /data/local/tmp/gsi_return/host_info.txt 2>/dev/null || true
 
-"$BB" mount -t tmpfs tmpfs /mnt 2>/dev/null || true
-mkdir -p /mnt/user/0/emulated /mnt/installer /mnt/androidwritable
-"$BB" mount --bind /data/media/0 /mnt/user/0/emulated 2>/dev/null || true
+"$BB" mount -t tmpfs -o mode=755 tmpfs /mnt 2>/dev/null || true
+mkdir -p \
+    /mnt/expand /mnt/asec /mnt/obb /mnt/media_rw /mnt/secure/asec \
+    /mnt/runtime/default /mnt/runtime/read /mnt/runtime/write /mnt/runtime/full \
+    /mnt/user/0/emulated /mnt/user/0/self \
+    /mnt/installer /mnt/androidwritable /mnt/pass_through
+chown 1000:1000 /mnt/expand 2>/dev/null || true
+chmod 0771 /mnt/expand 2>/dev/null || true
+chmod 0755 /mnt/asec /mnt/obb /mnt/runtime /mnt/runtime/default /mnt/runtime/read /mnt/runtime/write /mnt/runtime/full 2>/dev/null || true
+chmod 0750 /mnt/media_rw 2>/dev/null || true
+chmod 0700 /mnt/secure /mnt/secure/asec 2>/dev/null || true
+
+# Монтируем /data/media (НЕ /data/media/0!), чтобы /mnt/user/0/emulated/0/Android/{data,obb} резолвился в Zygote
+"$BB" mount --bind /data/media /mnt/user/0/emulated 2>/dev/null || true
+ln -sf /storage/emulated/0 /mnt/user/0/self/primary 2>/dev/null || true
+ln -sf /storage/emulated/0 /mnt/user/0/primary 2>/dev/null || true
+
 if "$BB" mount --make-shared /mnt 2>/dev/null; then
-    for mdir in installer androidwritable; do
-        "$BB" mount --bind /mnt/user "/mnt/$mdir" 2>/dev/null && "$BB" mount --make-slave "/mnt/$mdir" 2>/dev/null || true
+    for mdir in installer androidwritable pass_through; do
+        if "$BB" mount --rbind /mnt/user "/mnt/$mdir" 2>/dev/null || "$BB" mount --bind /mnt/user "/mnt/$mdir" 2>/dev/null; then
+            if [ ! -d "/mnt/$mdir/0/emulated/0" ]; then
+                mkdir -p "/mnt/$mdir/0/emulated"
+                "$BB" mount --bind /data/media "/mnt/$mdir/0/emulated" 2>/dev/null || true
+            fi
+            "$BB" mount --make-slave "/mnt/$mdir" 2>/dev/null || true
+        fi
     done
 fi
 
@@ -805,7 +1004,7 @@ mkdir -p \
     /data/system_ce/0 /data/system_de/0 /data/miui /data/misc/miui /data/bbkcore /data/vcode /data/misc/vivo \
     /data/flyme /data/misc/flyme /data/misc/nothing \
     /data/misc_ce/0 /data/misc_de/0 /data/vendor_ce/0 /data/vendor_de/0 \
-    /data/user/0 /data/user_de/0 /data/anr /data/tombstones
+    /data/user /data/user_de/0 /data/data /data/anr /data/tombstones
 chmod 700 /data/misc/keystore /data/misc/gatekeeper /data/misc/credstore /data/misc/installd 2>/dev/null || true
 chmod 771 /data/app /data/dalvik-cache /data/dalvik-cache/arm64 /data/system /data/anr 2>/dev/null || true
 chown 1000:1000 /data/anr /data/system /data/system_ce/0 /data/system_de/0 2>/dev/null || true

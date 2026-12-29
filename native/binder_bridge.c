@@ -13,7 +13,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <linux/android/binder.h>
+#include <linux/capability.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -23,12 +25,15 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
 #define HOST 0
 #define GUEST 1
+#define AID_SYSTEM 1000
 #define OTHER(c) (1 - (c))
 #define VM_SIZE ((1 * 1024 * 1024) - sysconf(_SC_PAGE_SIZE) * 2)
 
@@ -51,6 +56,7 @@
 
 static const char *CTX_NAME[2] = {"host", "guest"};
 static int g_fd[2] = {-1, -1};
+static uid_t g_host_uid = 0;
 static volatile int g_verbose = 0;
 
 static void logf_(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -524,7 +530,7 @@ static void adopt_guest_socket(const struct binder_transaction_data *tr) {
         if (f->hdr.type != BINDER_TYPE_FD) continue;
         struct stat st;
         if (fstat((int)f->fd, &st) || !S_ISSOCK(st.st_mode)) continue;
-        if (fchown((int)f->fd, getuid(), (gid_t)-1))
+        if (fchown((int)f->fd, g_host_uid, (gid_t)-1))
             LOG("could not take IPsec encap socket for netd: %s", strerror(errno));
     }
 }
@@ -674,6 +680,13 @@ static void handle_incoming(int ctx, struct binder_transaction_data *tr) {
     free_buffer(ctx, tr->data.ptr.buffer);
     if (oneway) return;
     if (st || !rep.ok) {
+        if (dst == GUEST && st != 0) {
+            static int host_to_guest_err_logs = 0;
+            if (__atomic_load_n(&host_to_guest_err_logs, __ATOMIC_RELAXED) < 32 &&
+                __atomic_fetch_add(&host_to_guest_err_logs, 1, __ATOMIC_RELAXED) < 32) {
+                LOG("host->guest_cb transact code=%u failed st=%d", code, st);
+            }
+        }
         send_reply(ctx, NULL, 0, st ? st : ST_FAILED_TRANSACTION);
         return;
     }
@@ -789,6 +802,69 @@ static int sm_lookup(int ctx, uint32_t code, const char *name, int *kind, uint32
 
 static int sm_check(int ctx, const char *name, int *kind, uint32_t *handle, node_t **own, int32_t *stab) {
     return sm_lookup(ctx, SM_CHECK, name, kind, handle, own, stab);
+}
+
+static int binder_is_dead(int ctx, uint32_t handle) {
+    return transact(ctx, handle, PING_TRANSACTION, 0, NULL, NULL) == ST_DEAD_OBJECT;
+}
+
+// Проверяет, мёртв ли сервис `name` в реестре HOST (fail-closed: при любой ошибке IPC
+// или исключении возвращает 0), не создавая постоянной записи в g_nodes и освобождая
+// временную ссылку BC_RELEASE/BC_DECREFS после PING_TRANSACTION.
+static int host_service_is_dead(const char *name) {
+    pbuf_t p = {0};
+    pb_iface(&p, "android.os.IServiceManager");
+    pb_str16(&p, name);
+    reply_t rep = {0};
+    int st = transact(HOST, 0, SM_CHECK, TF_ACCEPT_FDS, &p, &rep);
+    pb_free(&p);
+    if (st != 0 || !rep.ok) return 0;
+
+    rd_t r = {(void *)(uintptr_t)rep.tr.data.ptr.buffer, rep.tr.data_size, 0, NULL, 0};
+    int32_t ex = -1;
+    int dead = 0;
+    int have_handle = 0;
+    uint32_t hh = 0;
+    if (!rd_i32(&r, &ex) && ex == 0 && r.pos + sizeof(struct flat_binder_object) <= r.len) {
+        struct flat_binder_object f;
+        memcpy(&f, r.data + r.pos, sizeof f);
+        if (f.hdr.type == BINDER_TYPE_BINDER && !f.cookie) {
+            dead = 1;
+        } else if (f.hdr.type == BINDER_TYPE_HANDLE) {
+            have_handle = 1;
+            hh = f.handle;
+            struct { uint32_t c1; uint32_t h1; uint32_t c2; uint32_t h2; } __attribute__((packed)) acq = {
+                BC_INCREFS, hh, BC_ACQUIRE, hh};
+            write_cmds(HOST, &acq, sizeof acq);
+        }
+    }
+    free_buffer(HOST, rep.tr.data.ptr.buffer);
+    if (have_handle) {
+        dead = binder_is_dead(HOST, hh);
+        struct { uint32_t c1; uint32_t h1; uint32_t c2; uint32_t h2; } __attribute__((packed)) rel = {
+            BC_RELEASE, hh, BC_DECREFS, hh};
+        write_cmds(HOST, &rel, sizeof rel);
+    }
+    return dead;
+}
+
+// Минимальный белый список хостовых сервисов, чьи мёртвые записи допускается заменить
+// живыми гостевыми сервисами в HOST servicemanager (без пробуждения прочих демонов хоста).
+static int host_dead_replaceable(const char *name) {
+    static const char *const ALLOW[] = {
+        "permission",
+        "permission_checker",
+        "permissionmgr",
+        "appops",
+        "sensor_privacy",
+        "scheduling_policy",
+        "processinfo",
+        NULL
+    };
+    for (int i = 0; ALLOW[i]; i++) {
+        if (strcmp(name, ALLOW[i]) == 0) return 1;
+    }
+    return 0;
 }
 
 static int sm_add(int ctx, const char *name, node_t *nd, int32_t stab) {
@@ -915,6 +991,7 @@ static names_t g_to_host;    // names we put in the host registry
 static names_t g_guest_owned; // names the guest took over from us
 static names_t g_failed;      // names a registry refused; not retried
 static names_t g_lazy;        // on-demand host services (from init .rc files)
+static int g_perm_ready = 0;  // битовая маска: 1=permission, 2=permission_checker, 4=permissionmgr
 
 static void mirror_set(mirror_t *m, const char *name, uint32_t h) {
     for (size_t i = 0; i < m->names.n; i++)
@@ -945,6 +1022,11 @@ static void sync_once(int initial) {
         uint32_t prev;
         int mirrored = mirror_get(&g_to_guest, n, &prev);
         if (!mirrored && names_has(&gn, n)) continue;  // the guest provides its own
+        // Не пробрасываем и не закрепляем в g_nodes мёртвые остатки остановленного хостового system_server.
+        if (!mirrored && host_service_is_dead(n)) {
+            VLOG("host->guest %s: dead host binder, skipped", n);
+            continue;
+        }
         int kind;
         uint32_t h = 0;
         node_t *own = NULL;
@@ -1009,12 +1091,17 @@ static void sync_once(int initial) {
         }
     }
     // guest -> host (гостевые framework-сервисы, нужные хостовым HAL-демонам
-    // вроде audioserver и cameraserver; всё из DENY[] строго отбрасывается)
+    // вроде audioserver, cameraserver и netd/resolv; всё из DENY[] строго отбрасывается)
     for (size_t i = 0; i < gn.n; i++) {
         const char *n = gn.v[i];
         uint32_t tmp;
         if (denied(n) || mirror_get(&g_to_guest, n, &tmp) || names_has(&g_to_host, n) || names_has(&g_failed, n)) continue;
-        if (names_has(&hn, n)) continue;
+        int replaced_dead = 0;
+        if (names_has(&hn, n)) {
+            if (!host_dead_replaceable(n)) continue;
+            if (!host_service_is_dead(n)) continue;
+            replaced_dead = 1;
+        }
         int kind;
         uint32_t h = 0;
         node_t *own = NULL;
@@ -1025,7 +1112,14 @@ static void sync_once(int initial) {
         if (ex == 0) {
             names_add(&g_to_host, n);
             added++;
-            VLOG("guest->host %s", n);
+            if (!strcmp(n, "permission")) g_perm_ready |= 1;
+            else if (!strcmp(n, "permission_checker")) g_perm_ready |= 2;
+            else if (!strcmp(n, "permissionmgr")) g_perm_ready |= 4;
+            if (!strcmp(n, "permission") || !strcmp(n, "permission_checker") || !strcmp(n, "permissionmgr")) {
+                LOG("guest->host %s: registered%s", n, replaced_dead ? " (replaced dead host service)" : "");
+            } else {
+                VLOG("guest->host %s%s", n, replaced_dead ? " (replaced dead host service)" : "");
+            }
         } else {
             LOG("guest->host %s: addService failed (%d), not retrying", n, ex);
             names_add(&g_failed, n);
@@ -1038,16 +1132,92 @@ static void sync_once(int initial) {
     names_free(&gn);
 }
 
+// Необратимо понижает привилегии процесса до AID_SYSTEM (1000:1000), сохраняя
+// только CAP_CHOWN (нужен adopt_guest_socket() для fchown encap-сокета netd).
+// Fail-closed: при любой ошибке понижения UID/GID возвращает -1 и не продолжает работу как root.
+static int drop_to_system_uid(void) {
+    int cap_chown_ok = 0;
+    if (geteuid() == 0) {
+        if (prctl(PR_SET_KEEPCAPS, 1L, 0L, 0L, 0L) != 0) {
+            LOG("WARNING: prctl(PR_SET_KEEPCAPS, 1) failed: %s", strerror(errno));
+        }
+        if (setgroups(0, NULL) != 0) {
+            LOG("WARNING: setgroups(0, NULL) failed: %s", strerror(errno));
+        }
+        if (setresgid((gid_t)AID_SYSTEM, (gid_t)AID_SYSTEM, (gid_t)AID_SYSTEM) != 0) {
+            LOG("ERROR: setresgid(%d) failed: %s", AID_SYSTEM, strerror(errno));
+            return -1;
+        }
+        if (setresuid((uid_t)AID_SYSTEM, (uid_t)AID_SYSTEM, (uid_t)AID_SYSTEM) != 0) {
+            LOG("ERROR: setresuid(%d) failed: %s", AID_SYSTEM, strerror(errno));
+            return -1;
+        }
+        if (getuid() != (uid_t)AID_SYSTEM || geteuid() != (uid_t)AID_SYSTEM) {
+            LOG("ERROR: post-drop UID check failed (ruid=%u euid=%u, expected %d)",
+                (unsigned)getuid(), (unsigned)geteuid(), AID_SYSTEM);
+            return -1;
+        }
+        struct __user_cap_header_struct hdr = {
+            .version = _LINUX_CAPABILITY_VERSION_3,
+            .pid = 0,
+        };
+        struct __user_cap_data_struct data[2];
+        memset(data, 0, sizeof(data));
+        data[0].permitted = (1u << CAP_CHOWN);
+        data[0].effective = (1u << CAP_CHOWN);
+        data[0].inheritable = 0;
+        if (syscall(SYS_capset, &hdr, data) == 0) {
+            cap_chown_ok = 1;
+            LOG("retained CAP_CHOWN after dropping privileges to AID_SYSTEM (%d)", AID_SYSTEM);
+        } else {
+            LOG("WARNING: capset(CAP_CHOWN) failed (non-fatal): %s", strerror(errno));
+        }
+        if (prctl(PR_SET_KEEPCAPS, 0L, 0L, 0L, 0L) != 0) {
+            LOG("WARNING: prctl(PR_SET_KEEPCAPS, 0) failed: %s", strerror(errno));
+        }
+    } else {
+        struct __user_cap_header_struct hdr = {
+            .version = _LINUX_CAPABILITY_VERSION_3,
+            .pid = 0,
+        };
+        struct __user_cap_data_struct data[2];
+        memset(data, 0, sizeof(data));
+        if (syscall(SYS_capget, &hdr, data) == 0 && (data[0].effective & (1u << CAP_CHOWN))) {
+            cap_chown_ok = 1;
+        }
+    }
+    g_host_uid = geteuid();
+    uid_t ruid = 0, euid = 0, suid = 0;
+    gid_t rgid = 0, egid = 0, sgid = 0;
+    if (getresuid(&ruid, &euid, &suid) != 0) {
+        ruid = getuid();
+        euid = g_host_uid;
+        suid = euid;
+    }
+    if (getresgid(&rgid, &egid, &sgid) != 0) {
+        rgid = getgid();
+        egid = getegid();
+        sgid = egid;
+    }
+    LOG("running as ruid=%u euid=%u suid=%u rgid=%u egid=%u sgid=%u (cap_chown=%s)",
+        (unsigned)ruid, (unsigned)euid, (unsigned)suid,
+        (unsigned)rgid, (unsigned)egid, (unsigned)sgid,
+        cap_chown_ok ? "yes" : "no");
+    return 0;
+}
+
 static int open_ctx(int ctx, const char *path) {
     int fd = open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0) { LOG("open %s: %s", path, strerror(errno)); return -1; }
     struct binder_version v = {0};
     if (ioctl(fd, BINDER_VERSION, &v) || v.protocol_version != BINDER_CURRENT_PROTOCOL_VERSION) {
         LOG("%s: bad binder version", path);
+        close(fd);
         return -1;
     }
     if (mmap(NULL, VM_SIZE, PROT_READ, MAP_PRIVATE | MAP_NORESERVE, fd, 0) == MAP_FAILED) {
         LOG("mmap %s: %s", path, strerror(errno));
+        close(fd);
         return -1;
     }
     uint32_t maxt = 31;
@@ -1091,6 +1261,7 @@ int main(int argc, char **argv) {
     signal(__SIGRTMIN + 3, SIG_IGN);
     signal(SIGQUIT, SIG_IGN);
     signal(SIGHUP, SIG_IGN);
+    if (drop_to_system_uid() != 0) return 1;
     if (open_ctx(HOST, argv[1]) || open_ctx(GUEST, argv[2])) return 1;
     if (wait_for_sm(HOST, 5)) { LOG("host servicemanager not reachable"); return 1; }
     LOG("waiting for the guest servicemanager...");
@@ -1109,10 +1280,21 @@ int main(int argc, char **argv) {
     }
     sync_once(1);
     FILE *f = fopen(argv[3], "w");
-    if (f) { fputs("ready\n", f); fclose(f); }
+    if (!f) {
+        LOG("ERROR: failed to create ready file %s: %s", argv[3], strerror(errno));
+        return 1;
+    }
+    fputs("ready\n", f);
+    fclose(f);
     LOG("READY");
+    int fast_polls = 0;
     for (;;) {
-        sleep(2);
+        if (fast_polls < 150 && (g_perm_ready & 0x7) != 0x7) {
+            usleep(200000);
+            fast_polls++;
+        } else {
+            sleep(2);
+        }
         sync_once(0);
     }
 }
