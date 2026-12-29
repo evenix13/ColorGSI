@@ -740,7 +740,7 @@ for rp_cand in \
         break
     fi
 done
-for helper in zygote_exec binder_bridge lmkd_stub; do
+for helper in zygote_exec binder_bridge lmkd_stub bpf_map_pin; do
     src_helper="$STAGE_DIR/scripts/$helper"
     [ -f "$src_helper" ] || src_helper="$BIN_DIR/$helper"
     if [ -f "$src_helper" ]; then
@@ -823,13 +823,121 @@ export EXTERNAL_STORAGE="/sdcard"
 exec >> "$INNER_LOG" 2>&1
 log "=== pivot_root выполнен успешно, /proc смонтирован ==="
 log "Проверка APEX-каталогов после pivot: system=$(ls /system/apex 2>/dev/null | wc -l), system_ext=$(ls /system_ext/apex 2>/dev/null | wc -l), product=$(ls /product/apex 2>/dev/null | wc -l)"
-BPF_TOP="$(ls /sys/fs/bpf 2>/dev/null | tr '\n' ' ' | cut -c1-160 || true)"
-BPF_NETD="$(ls /sys/fs/bpf/netd_shared 2>/dev/null | tr '\n' ' ' | cut -c1-160 || true)"
+BPF_TOP="$(ls /sys/fs/bpf 2>/dev/null | tr '\n' ' ' || true)"
+BPF_NETD="$(ls /sys/fs/bpf/netd_shared 2>/dev/null | tr '\n' ' ' || true)"
 BPF_PERM_MAP="нет"
 if [ -e /sys/fs/bpf/netd_shared/map_netd_uid_permission_map ]; then
     BPF_PERM_MAP="есть"
 fi
 log "Диагностика BPF: /sys/fs/bpf=[${BPF_TOP:-пусто}]; netd_shared=[${BPF_NETD:-пусто}]; map_netd_uid_permission_map=${BPF_PERM_MAP}"
+
+# Логируем DAC-права каталога и целевых карт хоста ДО наложения гостевого оверлея
+for bp_path in /sys/fs/bpf/netd_shared \
+               /sys/fs/bpf/netd_shared/map_netd_configuration_map \
+               /sys/fs/bpf/netd_shared/map_netd_iface_index_name_map \
+               /sys/fs/bpf/netd_shared/map_netd_l4s_accecn_enabled_map \
+               /sys/fs/bpf/netd_shared/map_netd_data_saver_enabled_map; do
+    if [ -e "$bp_path" ] || [ -L "$bp_path" ]; then
+        BP_STAT="$(stat -c '%a %u:%g %n' "$bp_path" 2>/dev/null || "$BB" stat -c '%a %u:%g %n' "$bp_path" 2>/dev/null || echo "ошибка stat $bp_path")"
+        log "DAC BPF: $BP_STAT"
+    else
+        log "DAC BPF: отсутствует $bp_path"
+    fi
+done
+
+# Приватный оверлей /sys/fs/bpf/netd_shared для гостя (хост никогда не затрагивается):
+# создаём приватный bpffs с 4 гостевыми картами и собираем tmpfs-обёртку, чтобы обойти
+# отсутствующие карты (ENOENT) и ограничительные DAC-права хоста (EACCES) в BpfNetMaps/BpfInterfaceMapHelper.
+if [ -d /sys/fs/bpf/netd_shared ] && [ -x /data/local/tmp/gsi_bin/bpf_map_pin ]; then
+    BPF_PRIV="/data/local/tmp/gsi_bpf"
+    BPF_STAGE="/data/local/tmp/gsi_netd_shared"
+    "$BB" mkdir -p "$BPF_PRIV" 2>/dev/null || true
+    if BPF_MNT_ERR="$("$BB" mount -t bpf -o nodev,noexec,nosuid bpf "$BPF_PRIV" 2>&1)"; then
+        BPF_PRIV_MAPS=""
+        for spec in \
+            "map_netd_uid_permission_map:4:1:5000:1" \
+            "map_netd_configuration_map:4:4:2:2" \
+            "map_netd_iface_index_name_map:4:16:1000:1" \
+            "map_netd_l4s_accecn_enabled_map:4:1:1:2" \
+            "map_netd_local_net_blocked_uid_map:4:1:5000:1" \
+            "map_netd_data_saver_enabled_map:4:1:1:2" \
+            "map_netd_uid_owner_map:4:8:4000:1" \
+            "map_netd_uid_counterset_map:4:1:2000:1" \
+            "map_netd_ingress_discard_map:16:8:100:1" \
+            "map_netd_cookie_tag_map:8:8:10000:1" \
+            "map_netd_app_uid_stats_map:4:32:10000:1" \
+            "map_netd_stats_map_A:16:32:5000:1" \
+            "map_netd_stats_map_B:16:32:5000:1" \
+            "map_netd_iface_stats_map:4:32:1000:1"; do
+            mname="${spec%%:*}"
+            mrest="${spec#*:}"
+            mk="${mrest%%:*}"
+            mrest="${mrest#*:}"
+            mv="${mrest%%:*}"
+            mrest="${mrest#*:}"
+            me="${mrest%%:*}"
+            mt="${mrest#*:}"
+            mpin="$BPF_PRIV/$mname"
+            if BPF_PIN_ERR="$(/data/local/tmp/gsi_bin/bpf_map_pin "$mpin" "$mk" "$mv" "$me" "$mt" 2>&1)" && [ -e "$mpin" ]; then
+                chown 0:1000 "$mpin" 2>/dev/null || true
+                chmod 0666 "$mpin" 2>/dev/null || true
+                BPF_PRIV_MAPS="${BPF_PRIV_MAPS:+$BPF_PRIV_MAPS }$mname"
+            else
+                log "ПРЕДУПРЕЖДЕНИЕ [BPF]: bpf_map_pin не смог создать $mpin: ${BPF_PIN_ERR:-ошибка}"
+            fi
+        done
+        if [ -n "$BPF_PRIV_MAPS" ]; then
+            "$BB" mkdir -p "$BPF_STAGE" 2>/dev/null || true
+            if BPF_STAGE_ERR="$("$BB" mount -t tmpfs -o mode=755 tmpfs "$BPF_STAGE" 2>&1)"; then
+                for bentry in /sys/fs/bpf/netd_shared/*; do
+                    [ -e "$bentry" ] || [ -L "$bentry" ] || continue
+                    bname="$(basename "$bentry")"
+                    case " $BPF_PRIV_MAPS " in
+                        *" $bname "*) continue ;;
+                    esac
+                    if [ -d "$bentry" ]; then
+                        "$BB" mkdir -p "$BPF_STAGE/$bname" 2>/dev/null || true
+                    else
+                        touch "$BPF_STAGE/$bname" 2>/dev/null || true
+                    fi
+                    "$BB" mount --bind "$bentry" "$BPF_STAGE/$bname" 2>/dev/null || true
+                done
+                BPF_MOUNTED_MAPS=""
+                for mname in $BPF_PRIV_MAPS; do
+                    mpin="$BPF_PRIV/$mname"
+                    if touch "$BPF_STAGE/$mname" 2>/dev/null && \
+                       BPF_MAP_BIND_ERR="$("$BB" mount --bind "$mpin" "$BPF_STAGE/$mname" 2>&1)"; then
+                        BPF_MOUNTED_MAPS="${BPF_MOUNTED_MAPS:+$BPF_MOUNTED_MAPS }$mname"
+                    else
+                        log "ПРЕДУПРЕЖДЕНИЕ [BPF]: не удалось привязать $mpin в staging-каталог: ${BPF_MAP_BIND_ERR:-ошибка}"
+                    fi
+                done
+                if [ -n "$BPF_MOUNTED_MAPS" ]; then
+                    chmod 0755 "$BPF_STAGE" 2>/dev/null || true
+                    if BPF_OVL_ERR="$("$BB" mount --rbind "$BPF_STAGE" /sys/fs/bpf/netd_shared 2>&1)"; then
+                        log "OK [BPF]: оверлей /sys/fs/bpf/netd_shared активен (rbind, приватные карты: ${BPF_MOUNTED_MAPS})."
+                        log "DAC BPF [после]: $(stat -c '%a %u:%g %n' /sys/fs/bpf/netd_shared/map_netd_configuration_map 2>/dev/null || echo N/A)"
+                    else
+                        log "ПРЕДУПРЕЖДЕНИЕ [BPF]: не удалось смонтировать оверлей /sys/fs/bpf/netd_shared: ${BPF_OVL_ERR:-ошибка}"
+                        for mname in $BPF_MOUNTED_MAPS; do
+                            "$BB" umount "$BPF_STAGE/$mname" 2>/dev/null || true
+                        done
+                        "$BB" umount -l "$BPF_STAGE" 2>/dev/null || true
+                    fi
+                else
+                    log "ПРЕДУПРЕЖДЕНИЕ [BPF]: ни одна приватная карта не привязана в staging-каталог."
+                    "$BB" umount -l "$BPF_STAGE" 2>/dev/null || true
+                fi
+            else
+                log "ПРЕДУПРЕЖДЕНИЕ [BPF]: не удалось смонтировать tmpfs $BPF_STAGE: ${BPF_STAGE_ERR:-ошибка}"
+            fi
+        else
+            log "ПРЕДУПРЕЖДЕНИЕ [BPF]: не удалось создать ни одной приватной BPF-карты в $BPF_PRIV."
+        fi
+    else
+        log "ПРЕДУПРЕЖДЕНИЕ [BPF]: не удалось смонтировать приватный bpffs $BPF_PRIV: ${BPF_MNT_ERR:-ошибка}"
+    fi
+fi
 
 # Отмонтируем старый хостовый корень в режиме строгой изоляции (гость не видит /postinstall/data)
 "$BB" umount -l /postinstall 2>/dev/null || true

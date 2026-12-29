@@ -345,6 +345,19 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                 [ -n "$bl_pid" ] && kill -TERM "$bl_pid" 2>/dev/null || true
                 rm -f "$BOOT_LOGCAT_PID"
             fi
+            echo "$(date '+%F %T') [activator] Автоматический возврат и перезагрузка в хостовую ОС после ошибки запуска..." >> "$ACT_LOG"
+            sw_log "[activator] Автоматический возврат и перезагрузка в хостовую ОС после ошибки запуска..."
+            rm -f "$ACTIVATOR_PID_FILE"
+            sleep 1
+            if [ -n "${RETURN_SCRIPT:-}" ] && [ -x "$RETURN_SCRIPT" ]; then
+                if command -v timeout >/dev/null 2>&1; then
+                    timeout 15 "$RETURN_SCRIPT" --from-watchdog >> "$LOG_FILE" 2>&1 || true
+                else
+                    "$RETURN_SCRIPT" --from-watchdog >> "$LOG_FILE" 2>&1 || true
+                fi
+            fi
+            sync
+            reboot 2>/dev/null || /system/bin/reboot 2>/dev/null || "$BB" reboot -f 2>/dev/null || true
             exit 1
         fi
 

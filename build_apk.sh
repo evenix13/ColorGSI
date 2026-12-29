@@ -159,6 +159,14 @@ strip "$PROJECT_DIR/assets/lmkd_stub" 2>/dev/null || true
 chmod 755 "$PROJECT_DIR/assets/lmkd_stub"
 file -b "$PROJECT_DIR/assets/lmkd_stub"
 
+echo "[build] Компиляция $CC_BIN -static -O2 native/bpf_map_pin.c -> assets/bpf_map_pin"
+"$CC_BIN" -static -O2 -Wall -Wextra \
+    -o "$PROJECT_DIR/assets/bpf_map_pin" \
+    "$PROJECT_DIR/native/bpf_map_pin.c"
+strip "$PROJECT_DIR/assets/bpf_map_pin" 2>/dev/null || true
+chmod 755 "$PROJECT_DIR/assets/bpf_map_pin"
+file -b "$PROJECT_DIR/assets/bpf_map_pin"
+
 echo "=== 3. Подготовка каталогов сборки и keystore ==="
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR/gen" "$BUILD_DIR/classes" "$BUILD_DIR/dex" \

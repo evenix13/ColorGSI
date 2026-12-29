@@ -13,6 +13,7 @@ assets/key_watchdog
 assets/binder_bridge
 assets/simg2img
 assets/lmkd_stub
+assets/bpf_map_pin
 assets/BackToColorOS.apk
 
 # Logs & temporary files

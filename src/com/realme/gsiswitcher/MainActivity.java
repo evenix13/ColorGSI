@@ -85,6 +85,7 @@ public class MainActivity extends Activity {
         "binder_bridge",
         "simg2img",
         "lmkd_stub",
+        "bpf_map_pin",
         "BackToColorOS.apk"
     };
 
@@ -469,7 +470,7 @@ public class MainActivity extends Activity {
         switchTab(TAB_HOME);
 
         trimUiConsoleLogIfOversized();
-        appendLog("=== ColorGSI v2.3.8 (OLED 4-Tab · " + hostDeviceLabel + " / " + hostOsName + ") ===");
+        appendLog("=== ColorGSI v2.3.14 (OLED 4-Tab · " + hostDeviceLabel + " / " + hostOsName + ") ===");
         appendLog("Изоляция: binder_bridge + приватный /data + VINTF-защита");
         updatePreparedBadgeUi();
         refreshPreflightIndicators(true);

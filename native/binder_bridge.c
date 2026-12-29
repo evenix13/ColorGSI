@@ -980,6 +980,10 @@ static const char *DENY[] = {
     "idmap",
     "media.codec",
     "media.metrics",
+    "media.sound_trigger_hw",
+    "soundtrigger",
+    "soundtrigger_middleware",
+    "android.hardware.soundtrigger3.",
     /* Защитные / служебные сервисы Oplus (realme / OPPO / OnePlus) */
     "oplus_recovery",
     "oplus_sec",
