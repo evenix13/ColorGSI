@@ -192,7 +192,6 @@ sw_log "Подавление логов SurfaceFlinger и запуск диаг�
 for tag in SurfaceFlinger AString libbinder.Parcel MediaCodecList AidlConversionCppNdk; do
     setprop "log.tag.$tag" S 2>/dev/null || true
 done
-setprop persist.log.tag.SurfaceFlinger S 2>/dev/null || true
 
 if command -v logcat >/dev/null 2>&1; then
     logcat -G 512K >/dev/null 2>&1 || true
@@ -327,22 +326,25 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
         # Как только system_server создал packages.list — сразу выравниваем UID каталогов (для SystemUI/Launcher3)
         if [ -n "$SS_PID" ] && [ "$fixed_once" -eq 0 ] && [ -s "$STAGE_DIR/guest_data/system/packages.list" ]; then
             echo "$(date '+%F %T') [activator] Обнаружен packages.list -> запуск fix_app_dirs.sh..." >> "$ACT_LOG"
-            "$BB" nsenter -t "$SS_PID" -m /system/bin/sh /data/local/tmp/gsi_bin/fix_app_dirs.sh 2>/dev/null || true
+            timeout 20 "$BB" nsenter -t "$SS_PID" -m /system/bin/sh /data/local/tmp/gsi_bin/fix_app_dirs.sh 2>/dev/null || true
             fixed_once=1
         fi
 
-        # Проверяем, не завершился ли контейнер досрочно (например, по жёсткой проверке изоляции)
+        # Проверяем, не завершился ли zygote_exec / фреймворк досрочно (даже если фоновые демоны ещё живы)
         if [ "$tries" -ge 15 ] && ! kill -0 "$CONTAINER_PID" 2>/dev/null \
-            && ! pidof binder_bridge >/dev/null 2>&1 \
-            && ! pidof zygote64 >/dev/null 2>&1 \
-            && ! pidof surfaceflinger >/dev/null 2>&1; then
-            echo "$(date '+%F %T') [activator] ВНИМАНИЕ: контейнер завершился досрочно (проверьте gsi_bridge.log и gsi_inner.log)!" >> "$ACT_LOG"
-            for glog in gsi_bridge.log gsi_lmkd_stub.log gsi_installd.log gsi_sm.log gsi_keystore2.log gsi_inner.log; do
+            && ! pidof zygote64 >/dev/null 2>&1; then
+            echo "$(date '+%F %T') [activator] ВНИМАНИЕ: zygote_exec / фреймворк завершился досрочно (PID=$CONTAINER_PID мёртв, zygote64 отсутствует; проверьте gsi_bridge.log и gsi_inner.log)!" >> "$ACT_LOG"
+            for glog in gsi_bridge.log gsi_installd.log gsi_sm.log gsi_keystore2.log gsi_inner.log gsi_lmkd_stub.log; do
                 if [ -f "$STAGE_DIR/guest_data/local/tmp/$glog" ]; then
                     cp -f "$STAGE_DIR/guest_data/local/tmp/$glog" "/data/local/tmp/$glog" 2>/dev/null || true
                     chmod 644 "/data/local/tmp/$glog" 2>/dev/null || true
                 fi
             done
+            if [ -f "$BOOT_LOGCAT_PID" ]; then
+                bl_pid="$(cat "$BOOT_LOGCAT_PID" 2>/dev/null | tr -d '\r\n' || true)"
+                [ -n "$bl_pid" ] && kill -TERM "$bl_pid" 2>/dev/null || true
+                rm -f "$BOOT_LOGCAT_PID"
+            fi
             exit 1
         fi
 
@@ -357,10 +359,10 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
         if [ -n "$SS_PID" ]; then
             ss_seen_ticks=$((ss_seen_ticks + 1))
             # Ждём именно появления mStatusBar (SystemUI готов!) или 65 тиков (~130 с для тяжёлых OEM GSI)
-            WIN_DUMP="$("$BB" nsenter -t "$SS_PID" -m /system/bin/dumpsys window 2>/dev/null || true)"
+            WIN_DUMP="$(timeout 5 "$BB" nsenter -t "$SS_PID" -m /system/bin/dumpsys window 2>/dev/null || true)"
             if echo "$WIN_DUMP" | grep -q "mStatusBar" || [ "$ss_seen_ticks" -ge 65 ]; then
                 echo "$(date '+%F %T') [activator] Готово к активации UI (PID=$SS_PID, ss_ticks=$ss_seen_ticks)! Выравниваем права и снимаем bootanimation..." >> "$ACT_LOG"
-                "$BB" nsenter -t "$SS_PID" -m /system/bin/sh /data/local/tmp/gsi_bin/fix_app_dirs.sh 2>/dev/null || true
+                timeout 20 "$BB" nsenter -t "$SS_PID" -m /system/bin/sh /data/local/tmp/gsi_bin/fix_app_dirs.sh 2>/dev/null || true
 
                 # Гарантируем включённую подсветку панели (~50% от max_brightness, резерв 2048)
                 BL_DIR="$(find_backlight_dir || true)"
@@ -434,7 +436,7 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                     echo "--- Key processes ---"
                     ps -A 2>/dev/null | grep -E 'zygote|system_server|surfaceflinger|systemui|launcher|trebuchet|nexuslauncher|miui\.home|bbk\.launcher|flyme\.launcher|nothing|settings|installd|binder_bridge|lmkd_stub' || true
                     echo "--- Focused windows ---"
-                    "$BB" nsenter -t "$SS_PID" -m /system/bin/dumpsys window windows 2>/dev/null | grep -E 'Window #|mCurrentFocus|mFocusedApp|mStatusBar|isOnScreen|mViewVisibility' | head -n 60 || true
+                    timeout 5 "$BB" nsenter -t "$SS_PID" -m /system/bin/dumpsys window windows 2>/dev/null | grep -E 'Window #|mCurrentFocus|mFocusedApp|mStatusBar|isOnScreen|mViewVisibility' | head -n 60 || true
                     echo "--- Recent crashes / ActivityManager / SystemUI ---"
                     logcat -d -v time AndroidRuntime:E SystemUI:W ActivityManager:I WindowManager:W '*:E' ArtService:S Parcel:S SurfaceFlinger:S AudioSystem:S AudioSystem-JNI:S ANDR-PERF-LM:S bms_heating:S HWCLightSensor:S RadioServiceIndication:S horae:S qsap_server:S BTAudioLeAudioAIDL:S 2>/dev/null | tail -n 120 || true
                 } > "$DIAG_LOG" 2>&1

@@ -88,10 +88,11 @@ echo "[prepare] OK: обнаружен ARM64 A/B rootfs (app_process64 прис�
 # Критично для совместимости GSI Android 15/16/17 поверх хостового ColorOS 17 (SDK 37)!
 echo "[prepare] Извлечение APEX-модулей из образа GSI в $APEX_DIR..."
 IMG_SIG="${GSI_IMG}:$(stat -c %s "$GSI_IMG" 2>/dev/null || echo 0)"
+APEX_SIG="v3:${GSI_IMG}:$(stat -c %s "$GSI_IMG" 2>/dev/null || echo 0):$(stat -c %Y "$GSI_IMG" 2>/dev/null || echo 0)"
 OLD_SIG="$(cat "$APEX_DIR/.source_img" 2>/dev/null || true)"
-if [ "$IMG_SIG" != "$OLD_SIG" ]; then
+if [ "$APEX_SIG" != "$OLD_SIG" ]; then
     rm -f "$APEX_DIR"/*.img "$APEX_DIR"/temp_*.apex 2>/dev/null || true
-    printf '%s\n' "$IMG_SIG" > "$APEX_DIR/.source_img"
+    printf '%s\n' "$APEX_SIG" > "$APEX_DIR/.source_img"
 fi
 
 UNZIP_CMD=""
@@ -107,8 +108,7 @@ extract_apex_payload() {
     out_img="$APEX_DIR/${target_apex}.img"
     [ -s "$out_img" ] && return 0
 
-    src_capex=""
-    src_apex=""
+    src_file=""
     for ap_dir in "$ROOTFS_DIR/system/apex" "$ROOTFS_DIR/system/system_ext/apex" "$ROOTFS_DIR/system/product/apex"; do
         [ -d "$ap_dir" ] || continue
         for prefix in com.android com.google.android; do
@@ -116,33 +116,34 @@ extract_apex_payload() {
                 "$ap_dir/${prefix}.${short_name}.capex" \
                 "$ap_dir/${prefix}.${short_name}.release.capex" \
                 "$ap_dir/${prefix}.${short_name}_compressed.capex" \
-                "$ap_dir/${prefix}.${short_name}"@*.capex; do
-                if [ -f "$cand" ]; then
-                    src_capex="$cand"
-                    break 3
-                fi
-            done
-            for cand in \
+                "$ap_dir/${prefix}.${short_name}"@*.capex \
                 "$ap_dir/${prefix}.${short_name}.apex" \
                 "$ap_dir/${prefix}.${short_name}.release.apex" \
                 "$ap_dir/${prefix}.${short_name}_compressed.apex" \
                 "$ap_dir/${prefix}.${short_name}"@*.apex; do
                 if [ -f "$cand" ]; then
-                    src_apex="$cand"
+                    src_file="$cand"
                     break 3
                 fi
             done
         done
     done
 
-    if [ -n "$src_capex" ]; then
-        tmp_apex="$APEX_DIR/temp_${short_name}.apex"
-        if $UNZIP_CMD -p "$src_capex" original_apex > "$tmp_apex" 2>/dev/null && [ -s "$tmp_apex" ]; then
-            $UNZIP_CMD -p "$tmp_apex" apex_payload.img > "$out_img" 2>/dev/null || true
+    if [ -n "$src_file" ]; then
+        case "$src_file" in
+            *.capex|*_compressed.apex)
+                ;;
+            *)
+                $UNZIP_CMD -p "$src_file" apex_payload.img > "$out_img" 2>/dev/null || true
+                ;;
+        esac
+        if [ ! -s "$out_img" ]; then
+            tmp_apex="$APEX_DIR/temp_${short_name}.apex"
+            if $UNZIP_CMD -p "$src_file" original_apex > "$tmp_apex" 2>/dev/null && [ -s "$tmp_apex" ]; then
+                $UNZIP_CMD -p "$tmp_apex" apex_payload.img > "$out_img" 2>/dev/null || true
+            fi
+            rm -f "$tmp_apex"
         fi
-        rm -f "$tmp_apex"
-    elif [ -n "$src_apex" ]; then
-        $UNZIP_CMD -p "$src_apex" apex_payload.img > "$out_img" 2>/dev/null || true
     fi
 
     if [ -s "$out_img" ]; then
@@ -164,20 +165,23 @@ extract_oem_apexes() {
             bname="$(basename "$ap_file")"
             aname="${bname%.capex}"
             aname="${aname%.apex}"
+            aname="${aname%_compressed}"
             out_img="$APEX_DIR/${aname}.img"
             [ -s "$out_img" ] && continue
             case "$ap_file" in
-                *.capex)
-                    tmp_apex="$APEX_DIR/temp_${aname}.apex"
-                    if $UNZIP_CMD -p "$ap_file" original_apex > "$tmp_apex" 2>/dev/null && [ -s "$tmp_apex" ]; then
-                        $UNZIP_CMD -p "$tmp_apex" apex_payload.img > "$out_img" 2>/dev/null || true
-                    fi
-                    rm -f "$tmp_apex"
+                *.capex|*_compressed.apex)
                     ;;
-                *.apex)
+                *)
                     $UNZIP_CMD -p "$ap_file" apex_payload.img > "$out_img" 2>/dev/null || true
                     ;;
             esac
+            if [ ! -s "$out_img" ]; then
+                tmp_apex="$APEX_DIR/temp_${aname}.apex"
+                if $UNZIP_CMD -p "$ap_file" original_apex > "$tmp_apex" 2>/dev/null && [ -s "$tmp_apex" ]; then
+                    $UNZIP_CMD -p "$tmp_apex" apex_payload.img > "$out_img" 2>/dev/null || true
+                fi
+                rm -f "$tmp_apex"
+            fi
             if [ -s "$out_img" ]; then
                 APEX_OK=$((APEX_OK + 1))
             else
@@ -223,7 +227,7 @@ for d in \
     media/0/DCIM media/0/Download media/0/Documents media/0/Pictures/Screenshots \
     misc/adb misc/apexdata misc/apexdata/com.android.tethering/netstats misc/bluedroid misc/bluetooth misc/credstore misc/flyme \
     misc/gatekeeper misc/installd misc/keystore misc/miui misc/net misc/nothing \
-    misc/profiles/cur/0 misc/profiles/ref/0 misc/systemkeys misc/user/0 misc/vivo misc/vold misc/wifi \
+    misc/profiles/cur/0 misc/profiles/ref/0 misc/shared_relro misc/systemkeys misc/user/0 misc/vivo misc/vold misc/wifi \
     misc_ce/0 misc_de/0 miui property resource-cache rollback ss \
     system/theme system/theme_magic system/users/0 system_ce/0 system_de/0/spblob \
     tombstones user user_de/0 vcode vendor/hardware vendor_ce/0 vendor_de/0; do
@@ -295,6 +299,14 @@ chmod 0700 "$GUEST_DATA_DIR/misc/installd" "$GUEST_DATA_DIR/misc/keystore" "$GUE
 chown 0:0 "$GUEST_DATA_DIR/misc/installd" "$GUEST_DATA_DIR/misc/keystore" "$GUEST_DATA_DIR/misc/gatekeeper" "$GUEST_DATA_DIR/misc/credstore" 2>/dev/null || true
 chmod 0777 "$GUEST_DATA_DIR/local/tmp" 2>/dev/null || true
 chown 1002:1002 "$GUEST_DATA_DIR/misc/bluedroid" "$GUEST_DATA_DIR/misc/bluetooth" 2>/dev/null || true
+chown 1037:1037 "$GUEST_DATA_DIR/misc/shared_relro" 2>/dev/null || true
+chmod 0771 "$GUEST_DATA_DIR/misc/shared_relro" 2>/dev/null || true
+chown 1000:2000 "$GUEST_DATA_DIR/misc/adb" 2>/dev/null || true
+chmod 0750 "$GUEST_DATA_DIR/misc/adb" 2>/dev/null || true
+if [ -f "$GUEST_DATA_DIR/misc/adb/adb_keys" ]; then
+    chown 1000:2000 "$GUEST_DATA_DIR/misc/adb/adb_keys" 2>/dev/null || true
+    chmod 0640 "$GUEST_DATA_DIR/misc/adb/adb_keys" 2>/dev/null || true
+fi
 chown -R 1023:1023 "$GUEST_DATA_DIR/media" 2>/dev/null || true
 
 # Переразметка SELinux-контекстов внутри гостевого /data (без рекурсии по misc и без перехода по симлинку user/0)
@@ -321,6 +333,7 @@ if command -v chcon >/dev/null 2>&1; then
     chcon -R u:object_r:apk_data_file:s0 "$GUEST_DATA_DIR/app" 2>/dev/null || true
     chcon -R u:object_r:media_rw_data_file:s0 "$GUEST_DATA_DIR/media" 2>/dev/null || true
     chcon u:object_r:resourcecache_data_file:s0 "$GUEST_DATA_DIR/resource-cache" 2>/dev/null || true
+    chcon u:object_r:shared_relro_file:s0 "$GUEST_DATA_DIR/misc/shared_relro" 2>/dev/null || true
 fi
 
 # Самовосстановление UID уже существующих каталогов приложений и ART-профилей по packages.list

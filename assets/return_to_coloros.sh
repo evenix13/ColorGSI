@@ -111,22 +111,43 @@ if [ -n "$PIDS_TO_KILL" ]; then
     done
 fi
 
-# 2. Быстрое завершение оставшихся процессов, работающих внутри rootfs контейнера (без 1600 форков readlink)
-echo "[return] Поиск и остановка процессов контейнера GSI..."
-GUEST_PIDS="$(ls -l /proc/[0-9]*/root /proc/[0-9]*/exe 2>/dev/null \
-    | grep "$STAGE_DIR" \
-    | sed -n 's|.*/proc/\([0-9][0-9]*\)/.*|\1|p' \
-    | sort -u || true)"
+# 2. Завершение оставшихся процессов контейнера GSI по отличному от хоста mount namespace (/proc/<pid>/ns/mnt)
+echo "[return] Поиск и остановка процессов контейнера GSI (по mount namespace)..."
+HOST_MNT_NS="$(readlink /proc/1/ns/mnt 2>/dev/null || true)"
+GUEST_PIDS=""
+if [ -n "$HOST_MNT_NS" ]; then
+    for ns_path in /proc/[0-9]*/ns/mnt; do
+        [ -L "$ns_path" ] || continue
+        pid="${ns_path#/proc/}"
+        pid="${pid%/ns/mnt}"
+        if [ "$pid" = "$$" ] || [ "$pid" = "${PPID:-0}" ] || [ "$pid" = "${WD_SKIP_PID:-}" ]; then
+            continue
+        fi
+        proc_ns="$(readlink "$ns_path" 2>/dev/null || true)"
+        if [ -n "$proc_ns" ] && [ "$proc_ns" != "$HOST_MNT_NS" ]; then
+            if grep -qE 'gsi_stage/guest_data|gsi_stage/mnt_pivot|/data/local/tmp/gsi_binderfs' "/proc/$pid/mountinfo" 2>/dev/null; then
+                cmdline="$({ tr '\0' ' ' < "/proc/$pid/cmdline"; } 2>/dev/null || true)"
+                case "$cmdline" in
+                    *key_watchdog*) continue ;;
+                esac
+                GUEST_PIDS="$GUEST_PIDS $pid"
+            fi
+        fi
+    done
+else
+    GUEST_PIDS="$(ls -l /proc/[0-9]*/root /proc/[0-9]*/exe 2>/dev/null \
+        | grep "$STAGE_DIR" \
+        | sed -n 's|.*/proc/\([0-9][0-9]*\)/.*|\1|p' \
+        | sort -u || true)"
+fi
 
 ALIVE_GUEST=""
 for pid in $GUEST_PIDS; do
-    if [ "$pid" = "$$" ] || [ "$pid" = "${PPID:-0}" ] || [ "$pid" = "$WD_SKIP_PID" ]; then
+    if [ "$pid" = "$$" ] || [ "$pid" = "${PPID:-0}" ] || [ "$pid" = "${WD_SKIP_PID:-}" ]; then
         continue
     fi
-    if [ "$FROM_WATCHDOG" -eq 1 ]; then
-        exe_link="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
-        case "$exe_link" in *key_watchdog*) continue ;; esac
-    fi
+    cmdline="$({ tr '\0' ' ' < "/proc/$pid/cmdline"; } 2>/dev/null || true)"
+    case "$cmdline" in *key_watchdog*) continue ;; esac
     echo "[return]   завершение гостевого процесса PID=$pid"
     kill -TERM "$pid" 2>/dev/null || true
     ALIVE_GUEST="$ALIVE_GUEST $pid"
@@ -163,6 +184,7 @@ if [ -n "$BB" ]; then
     done
 fi
 
+rm -rf "$STAGE_DIR/appsearch_lib64" "$STAGE_DIR/guest_ld.config.txt" 2>/dev/null || true
 rm -f "$FLAGS_DIR/running"
 
 if [ "$UNMOUNT_ONLY" -eq 1 ]; then

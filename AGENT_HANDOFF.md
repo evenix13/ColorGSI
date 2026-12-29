@@ -9,16 +9,16 @@ ColorGSI (`com.realme.gsiswitcher`) boots an ARM64 A/B **GSI inside an isolated 
 - Build host: iPad Air 2 running Arch Linux ARM (aarch64, 2 GB RAM). Build is pure CLI, no Gradle.
 - User language: Russian (chat); repo/docs: English.
 
-## 2. Status (v2.3.6)
+## 2. Status (v2.3.7)
 | Guest | Result on RMX5101 |
 |---|---|
 | AOSP 16 vanilla | **Works**: lockscreen, touch, buttons, shade, Wi-Fi, audio, ADB, Back to ColorOS. Camera does not work |
 | LineageOS 23.2 (A16) | Fix for APEX name variants added in v2.3.5, **not yet retested** |
-| PixelOS 17 (A17) | v2.3.5 crashed in `ConnectivityServiceThread` (BPF NPE). v2.3.6 uses host tethering APEX when SDK matches — **needs test** |
+| PixelOS 17 (A17) | v2.3.6 failed (`Signature mismatch` from swapping host `tethering`). v2.3.7 keeps guest `tethering` and explicitly bind-mounts `/sys/fs/bpf` so `BpfNetMaps` finds host BPF maps — **needs test** |
 | LineageOS 21 (A14) | Fails: `EGL15.EGL_NO_CONTEXT` JNI abort (old framework vs new ART). Unsupported |
 | Others in catalog | Untested |
 
-Release history: v2.3.3 (AID_SYSTEM binder_bridge, lmkd_stub), v2.3.4 (AppSearch libicing alias), v2.3.5 (apexdata dirs, APEX name variants), v2.3.6 (host tethering for same-SDK guests).
+Release history: v2.3.3 (AID_SYSTEM binder_bridge, lmkd_stub), v2.3.4 (AppSearch libicing alias), v2.3.5 (apexdata dirs, APEX name variants), v2.3.6 (reverted host tethering swap), v2.3.7 (explicit `/sys/fs/bpf` bind mount).
 
 ## 3. Repository layout
 ```

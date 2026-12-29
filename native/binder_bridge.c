@@ -867,6 +867,48 @@ static int host_dead_replaceable(const char *name) {
     return 0;
 }
 
+// Проверяет, безопасно ли обновить существующую запись `name` в HOST servicemanager
+// при перерегистрации гостевого сервиса (fail-closed: при любой ошибке IPC возвращает 0
+// и НИКОГДА не перезаписывает живой чужой хостовый демон).
+static int host_entry_is_replaceable_for_update(const char *name) {
+    pbuf_t p = {0};
+    pb_iface(&p, "android.os.IServiceManager");
+    pb_str16(&p, name);
+    reply_t rep = {0};
+    int st = transact(HOST, 0, SM_CHECK, TF_ACCEPT_FDS, &p, &rep);
+    pb_free(&p);
+    if (st != 0 || !rep.ok) return 0;
+
+    rd_t r = {(void *)(uintptr_t)rep.tr.data.ptr.buffer, rep.tr.data_size, 0, NULL, 0};
+    int32_t ex = -1;
+    int replaceable = 0;
+    int have_handle = 0;
+    uint32_t hh = 0;
+    if (!rd_i32(&r, &ex) && ex == 0 && r.pos + sizeof(struct flat_binder_object) <= r.len) {
+        struct flat_binder_object f;
+        memcpy(&f, r.data + r.pos, sizeof f);
+        if (f.hdr.type == BINDER_TYPE_BINDER) {
+            // Либо null-binder (!f.cookie), либо наш собственный прокси-узел (f.cookie != 0)
+            replaceable = 1;
+        } else if (f.hdr.type == BINDER_TYPE_HANDLE) {
+            have_handle = 1;
+            hh = f.handle;
+            struct { uint32_t c1; uint32_t h1; uint32_t c2; uint32_t h2; } __attribute__((packed)) acq = {
+                BC_INCREFS, hh, BC_ACQUIRE, hh};
+            write_cmds(HOST, &acq, sizeof acq);
+        }
+    }
+    free_buffer(HOST, rep.tr.data.ptr.buffer);
+    if (have_handle) {
+        int dead = binder_is_dead(HOST, hh);
+        struct { uint32_t c1; uint32_t h1; uint32_t c2; uint32_t h2; } __attribute__((packed)) rel = {
+            BC_RELEASE, hh, BC_DECREFS, hh};
+        write_cmds(HOST, &rel, sizeof rel);
+        replaceable = (dead && host_dead_replaceable(name)) ? 1 : 0;
+    }
+    return replaceable;
+}
+
 static int sm_add(int ctx, const char *name, node_t *nd, int32_t stab) {
     pbuf_t p = {0};
     pb_iface(&p, "android.os.IServiceManager");
@@ -987,7 +1029,7 @@ static struct { const char *name; const char *iface; } STUBS[] = {
 
 typedef struct { names_t names; uint32_t *handles; } mirror_t;
 static mirror_t g_to_guest;  // names we put in the guest registry, with host handles
-static names_t g_to_host;    // names we put in the host registry
+static mirror_t g_to_host;   // names we put in the host registry, with guest handles
 static names_t g_guest_owned; // names the guest took over from us
 static names_t g_failed;      // names a registry refused; not retried
 static names_t g_lazy;        // on-demand host services (from init .rc files)
@@ -1018,7 +1060,7 @@ static void sync_once(int initial) {
     // host -> guest
     for (size_t i = 0; i < hn.n; i++) {
         const char *n = hn.v[i];
-        if (denied(n) || names_has(&g_to_host, n) || names_has(&g_guest_owned, n) || names_has(&g_failed, n)) continue;
+        if (denied(n) || names_has(&g_to_host.names, n) || names_has(&g_guest_owned, n) || names_has(&g_failed, n)) continue;
         uint32_t prev;
         int mirrored = mirror_get(&g_to_guest, n, &prev);
         if (!mirrored && names_has(&gn, n)) continue;  // the guest provides its own
@@ -1095,9 +1137,11 @@ static void sync_once(int initial) {
     for (size_t i = 0; i < gn.n; i++) {
         const char *n = gn.v[i];
         uint32_t tmp;
-        if (denied(n) || mirror_get(&g_to_guest, n, &tmp) || names_has(&g_to_host, n) || names_has(&g_failed, n)) continue;
+        if (denied(n) || mirror_get(&g_to_guest, n, &tmp) || names_has(&g_failed, n)) continue;
+        uint32_t prev = 0;
+        int mirrored = mirror_get(&g_to_host, n, &prev);
         int replaced_dead = 0;
-        if (names_has(&hn, n)) {
+        if (!mirrored && names_has(&hn, n)) {
             if (!host_dead_replaceable(n)) continue;
             if (!host_service_is_dead(n)) continue;
             replaced_dead = 1;
@@ -1107,18 +1151,25 @@ static void sync_once(int initial) {
         node_t *own = NULL;
         int32_t stab = 0;
         if (sm_check(GUEST, n, &kind, &h, &own, &stab) || kind != 1) continue;
+        if (mirrored && prev == h && names_has(&hn, n)) continue;
+        if (mirrored && names_has(&hn, n) && prev != h) {
+            if (!host_entry_is_replaceable_for_update(n)) continue;
+        }
         node_t *nd = get_node(GUEST, h);
         int ex = sm_add(HOST, n, nd, stab);
         if (ex == 0) {
-            names_add(&g_to_host, n);
+            mirror_set(&g_to_host, n, h);
             added++;
             if (!strcmp(n, "permission")) g_perm_ready |= 1;
             else if (!strcmp(n, "permission_checker")) g_perm_ready |= 2;
             else if (!strcmp(n, "permissionmgr")) g_perm_ready |= 4;
+            const char *verb = mirrored
+                ? (prev == h ? "re-added (missing from host registry)" : "re-registered (new guest handle)")
+                : "registered";
             if (!strcmp(n, "permission") || !strcmp(n, "permission_checker") || !strcmp(n, "permissionmgr")) {
-                LOG("guest->host %s: registered%s", n, replaced_dead ? " (replaced dead host service)" : "");
+                LOG("guest->host %s: %s%s", n, verb, replaced_dead ? " (replaced dead host service)" : "");
             } else {
-                VLOG("guest->host %s%s", n, replaced_dead ? " (replaced dead host service)" : "");
+                VLOG("guest->host %s: %s%s", n, verb, replaced_dead ? " (replaced dead host service)" : "");
             }
         } else {
             LOG("guest->host %s: addService failed (%d), not retrying", n, ex);
@@ -1127,7 +1178,7 @@ static void sync_once(int initial) {
     }
     if (initial || added)
         LOG("sync: host %zu, guest %zu services; mirrored %zu to guest, %zu to host (+%d)", hn.n, gn.n,
-            g_to_guest.names.n, g_to_host.n, added);
+            g_to_guest.names.n, g_to_host.names.n, added);
     names_free(&hn);
     names_free(&gn);
 }

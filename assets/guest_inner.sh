@@ -153,10 +153,35 @@ if [ -s "$STAGE_DIR/guest_slot_map" ]; then
     chmod 600 "$NEWROOT/metadata/password_slots/slot_map" 2>/dev/null || true
 fi
 
-# Проброс системных виртуальных ФС (/dev, /sys) и аппаратных разделов хоста (Adreno 722 / Qualcomm HAL)
-log "Bind-монтирование /dev, /sys, /vendor, /odm, Oplus /my_* (RO), linkerconfig и bootstrap-apex..."
+# Проброс системных виртуальных ФС (/dev, /sys, /sys/fs/bpf, /sys/fs/selinux) и аппаратных разделов хоста (Adreno 722 / Qualcomm HAL)
+log "Bind-монтирование /dev, /sys, /sys/fs/bpf (+подмонтирования), /sys/fs/selinux, /vendor, /odm, Oplus /my_* (RO), linkerconfig и bootstrap-apex..."
 "$BB" mount --rbind /dev "$NEWROOT/dev"
 "$BB" mount --rbind /sys "$NEWROOT/sys"
+# Явно привязываем /sys/fs/bpf и ВСЕ его подмонтирования (например /sys/fs/bpf/netd_shared):
+# BusyBox mount --rbind часто не переносит подмонтированные ФС, из-за чего BpfNetMaps падает с NPE!
+BPF_BOUND=0
+BPF_MOUNTS="$("$BB" awk '$2 == "/sys/fs/bpf" || index($2, "/sys/fs/bpf/") == 1 { print $2 }' /proc/mounts 2>/dev/null | sort -u || true)"
+for mp in $BPF_MOUNTS; do
+    [ -d "$mp" ] || continue
+    mkdir -p "$NEWROOT$mp" 2>/dev/null || true
+    if "$BB" mount --bind "$mp" "$NEWROOT$mp" 2>/dev/null; then
+        BPF_BOUND=$((BPF_BOUND + 1))
+        log "OK: bind $mp -> $NEWROOT$mp"
+    fi
+done
+if [ "$BPF_BOUND" -eq 0 ] && [ -d /sys/fs/bpf ]; then
+    mkdir -p "$NEWROOT/sys/fs/bpf" 2>/dev/null || true
+    if "$BB" mount --bind /sys/fs/bpf "$NEWROOT/sys/fs/bpf" 2>/dev/null; then
+        BPF_BOUND=1
+        log "OK: bind /sys/fs/bpf -> $NEWROOT/sys/fs/bpf"
+    fi
+fi
+if [ -d /sys/fs/selinux ]; then
+    mkdir -p "$NEWROOT/sys/fs/selinux" 2>/dev/null || true
+    if "$BB" mount --bind /sys/fs/selinux "$NEWROOT/sys/fs/selinux" 2>/dev/null; then
+        log "OK: bind /sys/fs/selinux -> $NEWROOT/sys/fs/selinux"
+    fi
+fi
 
 for hdir in /vendor /odm /vendor_dlkm /system_dlkm /bootstrap-apex /linkerconfig; do
     if [ -d "$hdir" ]; then
@@ -215,23 +240,10 @@ alloc_loop() {
 
 : > "$LOOPS_LIST" 2>/dev/null || true
 MOUNTED_GSI_APEX=0
-# Если SDK гостя == SDK хоста (например PixelOS 17 на ColorOS 17), берём хостовый com.android.tethering:
-# BPF-карты (/sys/fs/bpf/netd_shared, L4S и др.) загружены netbpfload хоста строго под ЕГО версию модуля,
-# иначе ConnectivityService падает с NPE в BpfNetMaps.setL4sEnabled.
-GUEST_SDK="$(sed -n 's/^ro.build.version.sdk=//p' "$ROOTFS_DIR/system/build.prop" 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
-HOST_SDK="$(getprop ro.build.version.sdk 2>/dev/null | tr -d '\r\n' || true)"
-USE_HOST_TETHERING=0
-if [ -n "$GUEST_SDK" ] && [ "$GUEST_SDK" = "$HOST_SDK" ] && [ -d /apex/com.android.tethering ]; then
-    USE_HOST_TETHERING=1
-    log "ИНФО: SDK гостя ($GUEST_SDK) == SDK хоста — используется хостовый com.android.tethering (совместимость BPF-карт)."
-fi
 if [ -d "$APEX_DIR" ]; then
     for img in "$APEX_DIR"/*.img; do
         [ -s "$img" ] || continue
         apex_name="$(basename "$img" .img)"
-        if [ "$USE_HOST_TETHERING" -eq 1 ] && [ "$apex_name" = "com.android.tethering" ]; then
-            continue
-        fi
         dest="$NEWROOT/apex/$apex_name"
         mkdir -p "$dest"
         loop_dev="$(alloc_loop || true)"
@@ -596,34 +608,76 @@ for gapex in "$NEWROOT"/apex/*; do
     expose_missing_apex_apks "$gname"
 done
 
-# Фикс AppSearch (libicing.so): на Android 17 хоста библиотека переименована в libicing_anywhere.so,
-# а в linkerconfig хоста /apex/com.android.appsearch/${LIB} отсутствует в namespace.default.search.paths —
+# Фикс AppSearch (libicing.so <-> libicing_anywhere.so): на Android 17 библиотека может называться libicing_anywhere.so
+# или libicing.so, а в linkerconfig хоста /apex/com.android.appsearch/${LIB} отсутствует в namespace.default.search.paths —
 # без этого AppSearchManagerService роняет system_server при разблокировке пользователя 0!
 APPSEARCH_LIB_DIR="$NEWROOT/apex/com.android.appsearch/lib64"
 if [ -d "$APPSEARCH_LIB_DIR" ]; then
+    APPSEARCH_ALIAS_SRC=""
+    APPSEARCH_ALIAS_DST=""
     if [ ! -e "$APPSEARCH_LIB_DIR/libicing.so" ] && [ -f "$APPSEARCH_LIB_DIR/libicing_anywhere.so" ]; then
+        APPSEARCH_ALIAS_SRC="libicing_anywhere.so"
+        APPSEARCH_ALIAS_DST="libicing.so"
+    elif [ ! -e "$APPSEARCH_LIB_DIR/libicing_anywhere.so" ] && [ -f "$APPSEARCH_LIB_DIR/libicing.so" ]; then
+        APPSEARCH_ALIAS_SRC="libicing.so"
+        APPSEARCH_ALIAS_DST="libicing_anywhere.so"
+    fi
+    if [ -n "$APPSEARCH_ALIAS_SRC" ]; then
         rm -rf "$STAGE_DIR/appsearch_lib64"
         mkdir -p "$STAGE_DIR/appsearch_lib64"
         cp -a "$APPSEARCH_LIB_DIR"/. "$STAGE_DIR/appsearch_lib64/" 2>/dev/null || true
-        ln -sf libicing_anywhere.so "$STAGE_DIR/appsearch_lib64/libicing.so"
-        chmod 755 "$STAGE_DIR/appsearch_lib64" 2>/dev/null || true
-        if "$BB" mount --bind "$STAGE_DIR/appsearch_lib64" "$APPSEARCH_LIB_DIR" 2>/dev/null; then
-            "$BB" mount -o remount,ro,bind "$APPSEARCH_LIB_DIR" 2>/dev/null || true
-            log "OK [AppSearch]: создан алиас libicing.so -> libicing_anywhere.so в /apex/com.android.appsearch/lib64"
+        if [ -f "$STAGE_DIR/appsearch_lib64/$APPSEARCH_ALIAS_SRC" ]; then
+            ln -sf "$APPSEARCH_ALIAS_SRC" "$STAGE_DIR/appsearch_lib64/$APPSEARCH_ALIAS_DST"
+            chmod 755 "$STAGE_DIR/appsearch_lib64" 2>/dev/null || true
+            if "$BB" mount --bind "$STAGE_DIR/appsearch_lib64" "$APPSEARCH_LIB_DIR" 2>/dev/null; then
+                "$BB" mount -o remount,ro,bind "$APPSEARCH_LIB_DIR" 2>/dev/null || true
+                log "OK [AppSearch]: создан алиас ${APPSEARCH_ALIAS_DST} -> ${APPSEARCH_ALIAS_SRC} в /apex/com.android.appsearch/lib64"
+            fi
+        else
+            log "ПРЕДУПРЕЖДЕНИЕ [AppSearch]: не удалось скопировать $APPSEARCH_ALIAS_SRC в $STAGE_DIR/appsearch_lib64, bind пропущен"
+            rm -rf "$STAGE_DIR/appsearch_lib64"
         fi
     fi
 fi
 
-# Добавляем /apex/com.android.appsearch/${LIB} в гостевой linkerconfig/ld.config.txt (строго в приватном namespace)
+# Добавляем /apex/com.android.appsearch/${LIB} в гостевой linkerconfig/ld.config.txt (строго в приватном namespace, по секциям без дублей)
 if [ -r /linkerconfig/ld.config.txt ] && [ -f "$NEWROOT/linkerconfig/ld.config.txt" ]; then
     GUEST_LD_CFG="$STAGE_DIR/guest_ld.config.txt"
     if "$BB" awk '
-        { print }
-        $0 == "namespace.default.search.paths = /system/${LIB}" {
-            print "namespace.default.search.paths += /apex/com.android.appsearch/${LIB}"
+        function flush_section(    i, search_done, perm_done) {
+            search_done = has_search_appsearch
+            perm_done = has_perm_appsearch
+            for (i = 0; i < n; i++) {
+                print lines[i]
+                if (!search_done && lines[i] ~ /^namespace\.default\.search\.paths[[:space:]]*=/) {
+                    print "namespace.default.search.paths += /apex/com.android.appsearch/${LIB}"
+                    search_done = 1
+                }
+                if (!perm_done && lines[i] ~ /^namespace\.default\.permitted\.paths[[:space:]]*[+]?=/) {
+                    print "namespace.default.permitted.paths += /apex/com.android.appsearch/${LIB}"
+                    perm_done = 1
+                }
+            }
+            n = 0
+            has_search_appsearch = 0
+            has_perm_appsearch = 0
         }
-        $0 == "namespace.default.permitted.paths += /system_ext/${LIB}" {
-            print "namespace.default.permitted.paths += /apex/com.android.appsearch/${LIB}"
+        /^\[.*\]$/ {
+            flush_section()
+            print
+            next
+        }
+        {
+            lines[n++] = $0
+            if ($0 ~ /^namespace\.default\.search\.paths[[:space:]]*[+]?=.*\/apex\/com\.android\.appsearch\//) {
+                has_search_appsearch = 1
+            }
+            if ($0 ~ /^namespace\.default\.permitted\.paths[[:space:]]*[+]?=.*\/apex\/com\.android\.appsearch\//) {
+                has_perm_appsearch = 1
+            }
+        }
+        END {
+            flush_section()
         }
     ' /linkerconfig/ld.config.txt > "$GUEST_LD_CFG" 2>/dev/null && [ -s "$GUEST_LD_CFG" ]; then
         chmod 644 "$GUEST_LD_CFG" 2>/dev/null || true
@@ -769,6 +823,13 @@ export EXTERNAL_STORAGE="/sdcard"
 exec >> "$INNER_LOG" 2>&1
 log "=== pivot_root выполнен успешно, /proc смонтирован ==="
 log "Проверка APEX-каталогов после pivot: system=$(ls /system/apex 2>/dev/null | wc -l), system_ext=$(ls /system_ext/apex 2>/dev/null | wc -l), product=$(ls /product/apex 2>/dev/null | wc -l)"
+BPF_TOP="$(ls /sys/fs/bpf 2>/dev/null | tr '\n' ' ' | cut -c1-160 || true)"
+BPF_NETD="$(ls /sys/fs/bpf/netd_shared 2>/dev/null | tr '\n' ' ' | cut -c1-160 || true)"
+BPF_PERM_MAP="нет"
+if [ -e /sys/fs/bpf/netd_shared/map_netd_uid_permission_map ]; then
+    BPF_PERM_MAP="есть"
+fi
+log "Диагностика BPF: /sys/fs/bpf=[${BPF_TOP:-пусто}]; netd_shared=[${BPF_NETD:-пусто}]; map_netd_uid_permission_map=${BPF_PERM_MAP}"
 
 # Отмонтируем старый хостовый корень в режиме строгой изоляции (гость не видит /postinstall/data)
 "$BB" umount -l /postinstall 2>/dev/null || true
@@ -1046,6 +1107,8 @@ mkdir -p \
     /data/misc/gatekeeper \
     /data/misc/credstore \
     /data/misc/vold \
+    /data/misc/shared_relro \
+    /data/misc/adb \
     /data/misc/apexdata \
     /data/misc/apexdata/com.android.tethering/netstats \
     /data/misc/apexdata/com.android.wifi \
@@ -1068,6 +1131,14 @@ chmod 771 /data/app /data/dalvik-cache /data/dalvik-cache/arm64 /data/system /da
     /data/misc/apexdata/com.android.appsearch /data/misc/apexdata/com.android.art 2>/dev/null || true
 chown 1000:1000 /data/anr /data/system /data/system_ce/0 /data/system_de/0 2>/dev/null || true
 chown -R 1000:1000 /data/misc/apexdata 2>/dev/null || true
+chown 1037:1037 /data/misc/shared_relro 2>/dev/null || true
+chmod 0771 /data/misc/shared_relro 2>/dev/null || true
+chown 1000:2000 /data/misc/adb 2>/dev/null || true
+chmod 0750 /data/misc/adb 2>/dev/null || true
+if [ -f /data/misc/adb/adb_keys ]; then
+    chown 1000:2000 /data/misc/adb/adb_keys 2>/dev/null || true
+    chmod 0640 /data/misc/adb/adb_keys 2>/dev/null || true
+fi
 if [ -x /system/bin/keystore2 ]; then
     /system/bin/keystore2 /data/misc/keystore > /data/local/tmp/gsi_keystore2.log 2>&1 &
     echo "$!" > /data/local/tmp/gsi_keystore2.pid

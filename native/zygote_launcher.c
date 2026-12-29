@@ -30,6 +30,18 @@
 #define USAP_SOCKET_PATH   "/dev/socket/usap_pool_primary"
 #define APP_PROCESS_BIN    "/system/bin/app_process64"
 
+static volatile pid_t g_child_pid = 0;
+static volatile sig_atomic_t g_stop = 0;
+
+static void handle_stop_signal(int sig) {
+    (void)sig;
+    g_stop = 1;
+    pid_t p = g_child_pid;
+    if (p > 0) {
+        kill(p, SIGTERM);
+    }
+}
+
 static int create_unix_socket(const char *path) {
     int fd;
     struct sockaddr_un addr;
@@ -124,6 +136,15 @@ int main(int argc, char *argv[]) {
     /* Родитель остаётся лидером сессии, чтобы потомок после fork() мог выполнить setpgid(0, 0) */
     setsid();
     signal(SIGPIPE, SIG_IGN);
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = handle_stop_signal;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        sigaction(SIGTERM, &sa, NULL);
+        sigaction(SIGINT, &sa, NULL);
+    }
     umask(0);
 
     raw_zygote_fd = create_unix_socket(ZYGOTE_SOCKET_PATH);
@@ -181,13 +202,21 @@ int main(int argc, char *argv[]) {
     };
 
     /* Допускаем до 2 автоперезапусков при разовом сбое первого старта OEM GSI;
-     * при SIGKILL (от return_to_coloros.sh) завершаемся немедленно. */
+     * при SIGKILL/SIGTERM/SIGINT (от return_to_coloros.sh) завершаемся немедленно. */
     int last_rc = 0;
     for (int attempt = 1; attempt <= 3; attempt++) {
+        if (g_stop) {
+            if (attempt == 1) {
+                close(3);
+                close(4);
+            }
+            break;
+        }
         if (attempt > 1) {
             fprintf(stdout, "[zygote_exec] Автоперезапуск гостевого zygote64 (попытка %d/3) через 2 сек...\n", attempt);
             fflush(stdout);
             sleep(2);
+            if (g_stop) break;
             int rz = create_unix_socket(ZYGOTE_SOCKET_PATH);
             int ru = create_unix_socket(USAP_SOCKET_PATH);
             if (rz < 0 || ru < 0) {
@@ -204,8 +233,21 @@ int main(int argc, char *argv[]) {
             }
         }
 
+        sigset_t mask, oldmask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGTERM);
+        sigaddset(&mask, SIGINT);
+        sigprocmask(SIG_BLOCK, &mask, &oldmask);
+        if (g_stop) {
+            sigprocmask(SIG_SETMASK, &oldmask, NULL);
+            close(3);
+            close(4);
+            break;
+        }
+
         pid_t child = fork();
         if (child < 0) {
+            sigprocmask(SIG_SETMASK, &oldmask, NULL);
             fprintf(stderr, "[zygote_exec] ФАТАЛЬНО: fork() завершился ошибкой: %s\n", strerror(errno));
             close(3);
             close(4);
@@ -213,6 +255,9 @@ int main(int argc, char *argv[]) {
         }
 
         if (child == 0) {
+            signal(SIGTERM, SIG_DFL);
+            signal(SIGINT, SIG_DFL);
+            sigprocmask(SIG_SETMASK, &oldmask, NULL);
             /* Потомок НЕ является лидером сессии — ZygoteInit Os.setpgid(0, 0) пройдёт без EPERM */
             fprintf(stdout,
                     "[zygote_exec] child PID=%d (attempt %d/3): execv(%s, zygote64 -Xzygote -Xforcejitzygote --zygote --start-system-server), "
@@ -258,7 +303,12 @@ int main(int argc, char *argv[]) {
             _exit(127);
         }
 
-        /* Родитель закрывает свои копии сокетов и отслеживает жизнь гостевого zygote64 */
+        /* Родитель фиксирует PID до снятия маски сигналов, исключая гонку fork()/SIGTERM */
+        g_child_pid = child;
+        sigprocmask(SIG_SETMASK, &oldmask, NULL);
+        if (g_stop) {
+            kill(child, SIGTERM);
+        }
         close(3);
         close(4);
 
@@ -269,8 +319,12 @@ int main(int argc, char *argv[]) {
         }
 
         int status = 0;
-        while (waitpid(child, &status, 0) < 0) {
-            if (errno == EINTR) continue;
+        pid_t wret;
+        do {
+            wret = waitpid(child, &status, 0);
+        } while (wret < 0 && errno == EINTR);
+        g_child_pid = 0;
+        if (wret < 0) {
             break;
         }
 
@@ -279,14 +333,14 @@ int main(int argc, char *argv[]) {
             fprintf(stdout, "[zygote_exec] Гостевой zygote64 (PID=%d) завершился с кодом %d\n",
                     (int)child, last_rc);
             fflush(stdout);
-            if (last_rc == 127) break;
+            if (g_stop || last_rc == 127) break;
         } else if (WIFSIGNALED(status)) {
             int sig = WTERMSIG(status);
             last_rc = 128 + sig;
             fprintf(stdout, "[zygote_exec] Гостевой zygote64 (PID=%d) завершён сигналом %d\n",
                     (int)child, sig);
             fflush(stdout);
-            if (sig == SIGKILL) break;
+            if (g_stop || sig == SIGKILL || sig == SIGTERM || sig == SIGINT) break;
         } else {
             break;
         }
