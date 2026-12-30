@@ -1158,6 +1158,9 @@ static const char *DENY[] = {
     "idmap",
     "media.codec",
     "media.metrics",
+    /* Изоляция хостового cameraserver: кросс-ROM несовместимость ABI ICameraService (NPE в TorchModeHelper на HyperOS 3) */
+    "media.camera",
+    "android.frameworks.cameraservice.service.",
     /* Защитные / служебные сервисы Oplus (realme / OPPO / OnePlus) */
     "oplus_recovery",
     "oplus_sec",
