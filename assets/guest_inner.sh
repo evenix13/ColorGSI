@@ -1158,43 +1158,71 @@ if [ ! -f "$BRIDGE_READY" ]; then
 fi
 log "OK [БЕЗОПАСНОСТЬ]: приватный binderfs + binder_bridge активны ($(grep 'sync:' /data/local/tmp/gsi_bridge.log 2>/dev/null | tail -n 1 || echo ready))."
 
-# Настройка /data_mirror и /data/data (относительный симлинк /data/user/0 -> ../data вместо bind-mount,
-# чтобы исключить ошибку EXDEV Cross-device link в гостевом installd)
-log "Настройка /data_mirror и /data/data (/data/user/0 -> ../data)..."
-mkdir -p /data/user /data/user_de/0 /data/data /data/misc_ce/0 /data/misc_de/0 /data/misc/profiles/cur /data/misc/profiles/ref
-chown 1000:1000 /data/data /data/user 2>/dev/null || true
-chmod 0771 /data/data /data/user 2>/dev/null || true
-
-if [ -d /data/user/0 ] && [ ! -L /data/user/0 ]; then
-    log "Миграция содержимого каталога /data/user/0 -> /data/data..."
-    for uitem in /data/user/0/* /data/user/0/.*; do
-        ubase="$(basename "$uitem")"
-        case "$ubase" in .|..) continue ;; esac
-        [ -e "$uitem" ] || [ -L "$uitem" ] || continue
-        if [ ! -e "/data/data/$ubase" ] && [ ! -L "/data/data/$ubase" ]; then
-            mv "$uitem" "/data/data/$ubase" 2>/dev/null || "$BB" cp -a "$uitem" "/data/data/$ubase" 2>/dev/null || true
-        elif [ -d "$uitem" ] && [ ! -L "$uitem" ] && [ -d "/data/data/$ubase" ] && [ ! -L "/data/data/$ubase" ]; then
-            for sub in "$uitem"/* "$uitem"/.*; do
-                sbase="$(basename "$sub")"
-                case "$sbase" in .|..) continue ;; esac
-                [ -e "$sub" ] || [ -L "$sub" ] || continue
-                if [ ! -e "/data/data/$ubase/$sbase" ] && [ ! -L "/data/data/$ubase/$sbase" ]; then
-                    mv "$sub" "/data/data/$ubase/$sbase" 2>/dev/null || "$BB" cp -a "$sub" "/data/data/$ubase/$sbase" 2>/dev/null || true
-                fi
-            done
+# Рекурсивное безопасное слияние каталогов без перезаписи и потери данных
+migrate_dir_merge() {
+    local src="$1"
+    local dst="$2"
+    local item base
+    for item in "$src"/* "$src"/.*; do
+        base="$(basename "$item")"
+        case "$base" in .|..) continue ;; esac
+        [ -e "$item" ] || [ -L "$item" ] || continue
+        if [ ! -e "$dst/$base" ] && [ ! -L "$dst/$base" ]; then
+            if mv "$item" "$dst/$base" 2>/dev/null; then
+                :
+            elif "$BB" cp -a "$item" "$dst/$base" 2>/dev/null && rm -rf "$item" 2>/dev/null; then
+                :
+            else
+                MIGRATE_OK=0
+            fi
+        elif [ -d "$item" ] && [ ! -L "$item" ] && [ -d "$dst/$base" ] && [ ! -L "$dst/$base" ]; then
+            migrate_dir_merge "$item" "$dst/$base"
+            rmdir "$item" 2>/dev/null || MIGRATE_OK=0
+        else
+            # Конфликт существующего файла или симлинка — оставляем источник, чтобы не потерять данные
+            MIGRATE_OK=0
         fi
     done
-    rm -rf /data/user/0
-elif [ -L /data/user/0 ]; then
-    cur_u0_lnk="$(readlink /data/user/0 2>/dev/null || true)"
-    if [ "$cur_u0_lnk" != "../data" ]; then
-        rm -f /data/user/0
-    fi
-elif [ -e /data/user/0 ]; then
+}
+
+# Настройка /data_mirror и /data/user/0 (реальный каталог /data/user/0 + относительный симлинк /data/data -> user/0).
+# Это одновременно устраняет ошибку vold_prepare_subdirs (E/cutils: Not a directory: /data/user/0)
+# и исключает ошибку EXDEV (Cross-device link) в гостевом installd вместо bind-mount.
+log "Настройка /data_mirror и /data/user/0 (/data/data -> user/0)..."
+if [ -L /data/user/0 ]; then
+    rm -f /data/user/0
+elif [ -e /data/user/0 ] && [ ! -d /data/user/0 ]; then
     rm -f /data/user/0
 fi
-if [ ! -L /data/user/0 ]; then
-    ln -s ../data /data/user/0
+mkdir -p /data/user /data/user/0 /data/user_de/0 /data/misc_ce/0 /data/misc_de/0 /data/misc/profiles/cur /data/misc/profiles/ref
+chown 1000:1000 /data/user /data/user/0 2>/dev/null || true
+chmod 0771 /data/user /data/user/0 2>/dev/null || true
+
+if [ -d /data/data ] && [ ! -L /data/data ]; then
+    log "Миграция содержимого каталога /data/data -> /data/user/0..."
+    if awk -v p="/data/data" '$2 == p || index($2, p "/") == 1 { found=1 } END { exit !found }' /proc/mounts 2>/dev/null; then
+        log "ПРЕДУПРЕЖДЕНИЕ: под /data/data обнаружена точка монтирования — каталог не удалён."
+    else
+        MIGRATE_OK=1
+        migrate_dir_merge /data/data /data/user/0
+        if [ "$MIGRATE_OK" -eq 1 ] && rmdir /data/data 2>/dev/null; then
+            :
+        else
+            backup_dir="/data/data.bak.$$"
+            log "ПРЕДУПРЕЖДЕНИЕ: неполная миграция /data/data — остаток перемещён в $backup_dir (данные сохранены)."
+            mv /data/data "$backup_dir" 2>/dev/null || true
+        fi
+    fi
+elif [ -L /data/data ]; then
+    cur_data_lnk="$(readlink /data/data 2>/dev/null || true)"
+    if [ "$cur_data_lnk" != "user/0" ]; then
+        rm -f /data/data
+    fi
+elif [ -e /data/data ]; then
+    rm -f /data/data
+fi
+if [ ! -L /data/data ] && [ ! -e /data/data ]; then
+    ln -s user/0 /data/data
 fi
 
 "$BB" mount -t tmpfs -o mode=755 tmpfs /data_mirror 2>/dev/null || true
@@ -1203,7 +1231,7 @@ mkdir -p /data_mirror/data_de/null/0 /data_mirror/data_ce/null/0 \
     /data_mirror/cur_profiles /data_mirror/ref_profiles
 chmod -R 777 /data_mirror
 "$BB" mount --bind /data/user_de/0 /data_mirror/data_de/null/0 2>/dev/null || true
-"$BB" mount --bind /data/data /data_mirror/data_ce/null/0 2>/dev/null || true
+"$BB" mount --bind /data/user/0 /data_mirror/data_ce/null/0 2>/dev/null || true
 "$BB" mount --bind /data/misc_ce/0 /data_mirror/misc_ce/null/0 2>/dev/null || true
 "$BB" mount --bind /data/misc_de/0 /data_mirror/misc_de/null/0 2>/dev/null || true
 "$BB" mount --bind /data/misc/profiles/cur /data_mirror/cur_profiles 2>/dev/null || true
@@ -1295,7 +1323,7 @@ mkdir -p \
     /data/system_ce/0 /data/system_de/0 /data/miui /data/misc/miui /data/bbkcore /data/vcode /data/misc/vivo \
     /data/flyme /data/misc/flyme /data/misc/nothing \
     /data/misc_ce/0 /data/misc_de/0 /data/vendor_ce/0 /data/vendor_de/0 \
-    /data/user /data/user_de/0 /data/data /data/anr /data/tombstones
+    /data/user /data/user/0 /data/user_de/0 /data/anr /data/tombstones
 chmod 700 /data/misc/keystore /data/misc/gatekeeper /data/misc/credstore /data/misc/installd 2>/dev/null || true
 chmod 771 /data/app /data/dalvik-cache /data/dalvik-cache/arm64 /data/system /data/anr \
     /data/misc/apexdata /data/misc/apexdata/com.android.tethering /data/misc/apexdata/com.android.tethering/netstats \

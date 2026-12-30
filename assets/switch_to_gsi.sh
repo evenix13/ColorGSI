@@ -314,6 +314,7 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
     echo "$(date '+%F %T') [activator] Ожидание готовности гостевого system_server и SystemUI (mStatusBar)..." > "$ACT_LOG"
     tries=0
     fixed_once=0
+    fallback_disabled=0
     ss_seen_ticks=0
     while [ "$tries" -lt 120 ]; do
         sleep 2
@@ -335,6 +336,51 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
             echo "$(date '+%F %T') [activator] Обнаружен packages.list -> запуск fix_app_dirs.sh..." >> "$ACT_LOG"
             timeout 20 "$BB" nsenter -t "$SS_PID" -m /system/bin/sh /data/local/tmp/gsi_bin/fix_app_dirs.sh 2>/dev/null || true
             fixed_once=1
+        fi
+
+        # Раннее отключение FallbackHome на HyperOS до появления mStatusBar,
+        # чтобы com.miui.home не успел запустить com.android.settings/.FallbackHome
+        if [ -n "$SS_PID" ] && [ "$fallback_disabled" -eq 0 ] && [ -s "$STAGE_DIR/guest_data/system/packages.list" ]; then
+            fb_res="$("$BB" nsenter -t "$SS_PID" -m /system/bin/sh -c '
+                [ -f /data/local/tmp/gsi_bridge_ready ] || exit 10
+                [ -z "$(ls -A /dev/block 2>/dev/null)" ] || exit 10
+                if [ -s /data/local/tmp/gsi_classpath.rc ]; then
+                    while read -r kw k v; do
+                        [ "$kw" = "export" ] && [ -n "$k" ] && [ -n "$v" ] && export "$k=$v"
+                    done < /data/local/tmp/gsi_classpath.rc
+                fi
+                svc_out="$(timeout 2 /system/bin/service check package 2>/dev/null || true)"
+                case "$svc_out" in
+                    *"not found"*|"") exit 11 ;;
+                    *"found"*) ;;
+                    *) exit 11 ;;
+                esac
+                pm_out="$(timeout 3 /system/bin/pm list packages com.miui.home 2>/dev/null)" || exit 11
+                if echo "$pm_out" | grep -qx "package:com.miui.home"; then
+                    if timeout 3 /system/bin/pm disable --user 0 com.android.settings/.FallbackHome >/dev/null 2>&1; then
+                        echo "disabled"
+                        exit 0
+                    fi
+                    exit 12
+                fi
+                android_out="$(timeout 3 /system/bin/pm list packages android 2>/dev/null)" || exit 11
+                echo "$android_out" | grep -qx "package:android" || exit 11
+                echo "not_hyperos"
+                exit 0
+            ' 2>/dev/null || echo "rc:$?")"
+            case "$fb_res" in
+                disabled)
+                    echo "$(date '+%F %T') [activator] Раннее отключение FallbackHome выполнено успешно" >> "$ACT_LOG"
+                    fallback_disabled=1
+                    ;;
+                not_hyperos)
+                    echo "$(date '+%F %T') [activator] Пакет com.miui.home не обнаружен, раннее отключение FallbackHome пропущено" >> "$ACT_LOG"
+                    fallback_disabled=1
+                    ;;
+                *)
+                    echo "$(date '+%F %T') [activator] Раннее отключение FallbackHome отложено ($fb_res)" >> "$ACT_LOG"
+                    ;;
+            esac
         fi
 
         # Проверяем, не завершился ли zygote_exec / фреймворк досрочно (даже если фоновые демоны ещё живы)

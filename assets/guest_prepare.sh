@@ -232,7 +232,7 @@ fi
 echo "[prepare] Настройка изолированного гостевого /data в $GUEST_DATA_DIR..."
 for d in \
     adb anr apex app app-asec app-ephemeral app-lib app-private app-staging \
-    backup bbkcore cache dalvik-cache/arm64 data flyme incremental local/tmp \
+    backup bbkcore cache dalvik-cache/arm64 flyme incremental local/tmp \
     media/0/Android/data media/0/Android/obb media/0/Android/media \
     media/0/DCIM media/0/Download media/0/Documents media/0/Pictures/Screenshots \
     misc/adb misc/apexdata misc/apexdata/com.android.tethering/netstats misc/bluedroid misc/bluetooth misc/credstore misc/flyme \
@@ -240,44 +240,72 @@ for d in \
     misc/profiles/cur/0 misc/profiles/ref/0 misc/shared_relro misc/systemkeys misc/user/0 misc/vivo misc/vold misc/wifi \
     misc_ce/0 misc_de/0 miui property resource-cache rollback ss \
     system/theme system/theme_magic system/users/0 system_ce/0 system_de/0/spblob \
-    tombstones user user_de/0 vcode vendor/hardware vendor_ce/0 vendor_de/0; do
+    tombstones user user/0 user_de/0 vcode vendor/hardware vendor_ce/0 vendor_de/0; do
     mkdir -p "$GUEST_DATA_DIR/$d"
 done
 
-# Гарантируем, что guest_data/data — реальный каталог, а guest_data/user/0 — ОТНОСИТЕЛЬНЫЙ симлинк ../data
-# (НЕ абсолютный /data/data, чтобы не ссылаться на хост и не ловить EXDEV в гостевом installd!)
-if [ -d "$GUEST_DATA_DIR/user/0" ] && [ ! -L "$GUEST_DATA_DIR/user/0" ]; then
-    echo "[prepare] Миграция каталога $GUEST_DATA_DIR/user/0 -> $GUEST_DATA_DIR/data + симлинк ../data..."
-    for uitem in "$GUEST_DATA_DIR/user/0"/* "$GUEST_DATA_DIR/user/0"/.*; do
-        ubase="$(basename "$uitem")"
-        case "$ubase" in .|..) continue ;; esac
-        [ -e "$uitem" ] || [ -L "$uitem" ] || continue
-        if [ ! -e "$GUEST_DATA_DIR/data/$ubase" ] && [ ! -L "$GUEST_DATA_DIR/data/$ubase" ]; then
-            mv "$uitem" "$GUEST_DATA_DIR/data/$ubase" 2>/dev/null || "$BB" cp -a "$uitem" "$GUEST_DATA_DIR/data/$ubase" 2>/dev/null || true
-        elif [ -d "$uitem" ] && [ ! -L "$uitem" ] && [ -d "$GUEST_DATA_DIR/data/$ubase" ] && [ ! -L "$GUEST_DATA_DIR/data/$ubase" ]; then
-            for sub in "$uitem"/* "$uitem"/.*; do
-                sbase="$(basename "$sub")"
-                case "$sbase" in .|..) continue ;; esac
-                [ -e "$sub" ] || [ -L "$sub" ] || continue
-                if [ ! -e "$GUEST_DATA_DIR/data/$ubase/$sbase" ] && [ ! -L "$GUEST_DATA_DIR/data/$ubase/$sbase" ]; then
-                    mv "$sub" "$GUEST_DATA_DIR/data/$ubase/$sbase" 2>/dev/null || "$BB" cp -a "$sub" "$GUEST_DATA_DIR/data/$ubase/$sbase" 2>/dev/null || true
-                fi
-            done
+# Рекурсивное безопасное слияние каталогов без перезаписи и потери данных
+migrate_dir_merge() {
+    local src="$1"
+    local dst="$2"
+    local item base
+    for item in "$src"/* "$src"/.*; do
+        base="$(basename "$item")"
+        case "$base" in .|..) continue ;; esac
+        [ -e "$item" ] || [ -L "$item" ] || continue
+        if [ ! -e "$dst/$base" ] && [ ! -L "$dst/$base" ]; then
+            if mv "$item" "$dst/$base" 2>/dev/null; then
+                :
+            elif "$BB" cp -a "$item" "$dst/$base" 2>/dev/null && rm -rf "$item" 2>/dev/null; then
+                :
+            else
+                MIGRATE_OK=0
+            fi
+        elif [ -d "$item" ] && [ ! -L "$item" ] && [ -d "$dst/$base" ] && [ ! -L "$dst/$base" ]; then
+            migrate_dir_merge "$item" "$dst/$base"
+            rmdir "$item" 2>/dev/null || MIGRATE_OK=0
+        else
+            # Конфликт существующего файла или симлинка — оставляем источник, чтобы не потерять данные
+            MIGRATE_OK=0
         fi
     done
-    if ! grep -q " $GUEST_DATA_DIR/user/0" /proc/mounts 2>/dev/null; then
-        rm -rf "$GUEST_DATA_DIR/user/0"
-    fi
-elif [ -L "$GUEST_DATA_DIR/user/0" ]; then
-    cur_u0_lnk="$(readlink "$GUEST_DATA_DIR/user/0" 2>/dev/null || true)"
-    if [ "$cur_u0_lnk" != "../data" ]; then
-        rm -f "$GUEST_DATA_DIR/user/0"
-    fi
-elif [ -e "$GUEST_DATA_DIR/user/0" ]; then
+}
+
+# Гарантируем, что guest_data/user/0 — РЕАЛЬНЫЙ каталог, а guest_data/data — ОТНОСИТЕЛЬНЫЙ симлинк user/0.
+# Это одновременно устраняет ошибку vold_prepare_subdirs (E/cutils: Not a directory: /data/user/0)
+# и исключает ошибку EXDEV в гостевом installd (НЕ абсолютный /data/user/0, чтобы не ссылаться на хост).
+if [ -L "$GUEST_DATA_DIR/user/0" ]; then
+    rm -f "$GUEST_DATA_DIR/user/0"
+elif [ -e "$GUEST_DATA_DIR/user/0" ] && [ ! -d "$GUEST_DATA_DIR/user/0" ]; then
     rm -f "$GUEST_DATA_DIR/user/0"
 fi
-if [ ! -L "$GUEST_DATA_DIR/user/0" ] && [ ! -e "$GUEST_DATA_DIR/user/0" ]; then
-    ln -s ../data "$GUEST_DATA_DIR/user/0"
+mkdir -p "$GUEST_DATA_DIR/user/0"
+
+if [ -d "$GUEST_DATA_DIR/data" ] && [ ! -L "$GUEST_DATA_DIR/data" ]; then
+    echo "[prepare] Миграция каталога $GUEST_DATA_DIR/data -> $GUEST_DATA_DIR/user/0 + симлинк user/0..."
+    if awk -v p="$GUEST_DATA_DIR/data" '$2 == p || index($2, p "/") == 1 { found=1 } END { exit !found }' /proc/mounts 2>/dev/null; then
+        echo "[prepare] ПРЕДУПРЕЖДЕНИЕ: под $GUEST_DATA_DIR/data обнаружена точка монтирования — каталог не удалён."
+    else
+        MIGRATE_OK=1
+        migrate_dir_merge "$GUEST_DATA_DIR/data" "$GUEST_DATA_DIR/user/0"
+        if [ "$MIGRATE_OK" -eq 1 ] && rmdir "$GUEST_DATA_DIR/data" 2>/dev/null; then
+            :
+        else
+            backup_dir="$GUEST_DATA_DIR/data.bak.$$"
+            echo "[prepare] ПРЕДУПРЕЖДЕНИЕ: неполная миграция $GUEST_DATA_DIR/data — остаток перемещён в $backup_dir (данные сохранены)."
+            mv "$GUEST_DATA_DIR/data" "$backup_dir" 2>/dev/null || true
+        fi
+    fi
+elif [ -L "$GUEST_DATA_DIR/data" ]; then
+    cur_data_lnk="$(readlink "$GUEST_DATA_DIR/data" 2>/dev/null || true)"
+    if [ "$cur_data_lnk" != "user/0" ]; then
+        rm -f "$GUEST_DATA_DIR/data"
+    fi
+elif [ -e "$GUEST_DATA_DIR/data" ]; then
+    rm -f "$GUEST_DATA_DIR/data"
+fi
+if [ ! -L "$GUEST_DATA_DIR/data" ] && [ ! -e "$GUEST_DATA_DIR/data" ]; then
+    ln -s user/0 "$GUEST_DATA_DIR/data"
 fi
 
 # Не предсоздаём каталоги SystemUI/Launcher3 с чужим UID 1000 — собственный гостевой installd
@@ -297,7 +325,7 @@ for d in \
     system system_ce system_ce/0 system_de system_de/0 \
     misc misc/apexdata misc/apexdata/com.android.tethering misc/apexdata/com.android.tethering/netstats \
     misc/profiles misc/profiles/cur misc/profiles/cur/0 misc/profiles/ref misc/profiles/ref/0 \
-    misc_ce misc_ce/0 misc_de misc_de/0 user user_de user_de/0 data; do
+    misc_ce misc_ce/0 misc_de misc_de/0 user user/0 user_de user_de/0; do
     chown 1000:1000 "$GUEST_DATA_DIR/$d" 2>/dev/null || true
     chmod 0771 "$GUEST_DATA_DIR/$d" 2>/dev/null || true
 done
@@ -319,7 +347,7 @@ if [ -f "$GUEST_DATA_DIR/misc/adb/adb_keys" ]; then
 fi
 chown -R 1023:1023 "$GUEST_DATA_DIR/media" 2>/dev/null || true
 
-# Переразметка SELinux-контекстов внутри гостевого /data (без рекурсии по misc и без перехода по симлинку user/0)
+# Переразметка SELinux-контекстов внутри гостевого /data (без рекурсии по misc и без перехода по симлинку data)
 echo "[prepare] Применение SELinux-меток в гостевом /data..."
 if command -v chcon >/dev/null 2>&1; then
     chcon u:object_r:system_data_file:s0 "$GUEST_DATA_DIR" 2>/dev/null || true
@@ -328,13 +356,13 @@ if command -v chcon >/dev/null 2>&1; then
         misc misc/apexdata misc/apexdata/com.android.tethering misc/apexdata/com.android.tethering/netstats \
     misc/profiles misc/profiles/cur misc/profiles/cur/0 misc/profiles/ref misc/profiles/ref/0 \
         misc_ce misc_ce/0 misc_de misc_de/0 anr dalvik-cache local resource-cache app rollback incremental \
-        user user_de user_de/0 data; do
+        user user/0 user_de user_de/0; do
         chcon u:object_r:system_data_file:s0 "$GUEST_DATA_DIR/$d" 2>/dev/null || true
     done
     if [ ! -f "$GUEST_DATA_DIR/system/packages.list" ]; then
         chcon -R u:object_r:system_data_file:s0 "$GUEST_DATA_DIR/system" "$GUEST_DATA_DIR/system_ce" "$GUEST_DATA_DIR/system_de" 2>/dev/null || true
     fi
-    for app_sub in "$GUEST_DATA_DIR/data"/* "$GUEST_DATA_DIR/user_de/0"/*; do
+    for app_sub in "$GUEST_DATA_DIR/user/0"/* "$GUEST_DATA_DIR/user_de/0"/*; do
         [ -d "$app_sub" ] && [ ! -L "$app_sub" ] || continue
         chcon -R u:object_r:app_data_file:s0 "$app_sub" 2>/dev/null || true
     done
@@ -363,7 +391,7 @@ if [ -r "$GUEST_DATA_DIR/system/packages.list" ]; then
         case "$dir" in null|none) continue ;; esac
         case "$uid" in ''|*[!0-9]*) continue ;; esac
         for target in \
-            "$GUEST_DATA_DIR/data/$pkg" \
+            "$GUEST_DATA_DIR/user/0/$pkg" \
             "$GUEST_DATA_DIR/user_de/0/$pkg" \
             "$GUEST_DATA_DIR/misc/profiles/cur/0/$pkg"; do
             if [ -d "$target" ] && [ ! -L "$target" ]; then
@@ -468,7 +496,7 @@ while read -r pkg uid debug dir seinfo gids; do
     case "$dir" in null|none) continue ;; esac
     case "$uid" in ''|*[!0-9]*) continue ;; esac
 
-    for base in /data/data /data/user_de/0; do
+    for base in /data/user/0 /data/user_de/0; do
         target="$base/$pkg"
         if [ ! -d "$target" ]; then
             mkdir -p "$target" 2>/dev/null || true
@@ -526,7 +554,7 @@ cat > "$BIN_DIR/ensure_app_storage.sh" <<'EOF'
 #!/system/bin/sh
 # Фоновый сторож каталогов приложений: в первые 60 секунд загрузки проверяет packages.list
 # каждые 10 секунд (пропуская скан, если размер/mtime файла не изменились после прошлого прохода),
-# затем каждые 15 секунд выравнивает /data/data/<pkg>, /data/user_de/0/<pkg> и /data/misc/profiles/cur/0/<pkg>.
+# затем каждые 15 секунд выравнивает /data/user/0/<pkg>, /data/user_de/0/<pkg> и /data/misc/profiles/cur/0/<pkg>.
 
 PID_FILE="/data/local/tmp/ensure_app_storage.pid"
 PKGLIST="/data/system/packages.list"
@@ -545,7 +573,7 @@ while true; do
                 case "$dir" in null|none) continue ;; esac
                 case "$uid" in ''|*[!0-9]*) continue ;; esac
 
-                for base in /data/data /data/user_de/0; do
+                for base in /data/user/0 /data/user_de/0; do
                     target="$base/$pkg"
                     if [ ! -d "$target" ]; then
                         mkdir -p "$target" 2>/dev/null || true
