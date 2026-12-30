@@ -1480,6 +1480,55 @@ if [ "$MP_PROP" != "$MP_VALID" ]; then
     log "Установлено media.settings.xml=$MP_VALID (в памяти)."
 fi
 
+# Заполнение только пустых свойств pm.dexopt.* значениями по умолчанию в памяти (без перезаписи значений хоста и без persist.*)
+DEXOPT_SET_COUNT=0
+DEXOPT_SET_KEYS=""
+for _dx_pair in \
+    "pm.dexopt.first-use:speed-profile" \
+    "pm.dexopt.baseline:speed-profile" \
+    "pm.dexopt.secondary:verify" \
+    "pm.dexopt.install-create-dm:speed-profile" \
+    "pm.dexopt.first-boot:verify" \
+    "pm.dexopt.boot-after-ota:verify" \
+    "pm.dexopt.boot-after-mainline-update:verify" \
+    "pm.dexopt.post-boot:verify" \
+    "pm.dexopt.install:speed-profile" \
+    "pm.dexopt.install-fast:verify" \
+    "pm.dexopt.install-bulk:speed-profile" \
+    "pm.dexopt.install-bulk-secondary:verify" \
+    "pm.dexopt.install-bulk-downgraded:verify" \
+    "pm.dexopt.install-bulk-secondary-downgraded:verify" \
+    "pm.dexopt.bg-dexopt:speed-profile" \
+    "pm.dexopt.ab-ota:speed-profile" \
+    "pm.dexopt.inactive:verify" \
+    "pm.dexopt.shared:speed" \
+    "pm.dexopt.cmdline:verify"
+do
+    _dx_key="${_dx_pair%%:*}"
+    _dx_val="${_dx_pair#*:}"
+    _dx_cur="$(getprop "$_dx_key" 2>/dev/null || true)"
+    if [ -z "$_dx_cur" ]; then
+        if [ -x /data/local/tmp/gsi_bin/resetprop ]; then
+            /data/local/tmp/gsi_bin/resetprop -n "$_dx_key" "$_dx_val" 2>/dev/null || \
+                /data/local/tmp/gsi_bin/resetprop "$_dx_key" "$_dx_val" 2>/dev/null || \
+                setprop "$_dx_key" "$_dx_val" 2>/dev/null || true
+        else
+            setprop "$_dx_key" "$_dx_val" 2>/dev/null || true
+        fi
+        DEXOPT_SET_COUNT=$((DEXOPT_SET_COUNT + 1))
+        if [ -z "$DEXOPT_SET_KEYS" ]; then
+            DEXOPT_SET_KEYS="$_dx_key"
+        else
+            DEXOPT_SET_KEYS="$DEXOPT_SET_KEYS,$_dx_key"
+        fi
+    fi
+done
+if [ "$DEXOPT_SET_COUNT" -gt 0 ]; then
+    log "OK: заполнено пустых свойств pm.dexopt.* в памяти: $DEXOPT_SET_COUNT ($DEXOPT_SET_KEYS)."
+else
+    log "OK: все свойства pm.dexopt.* уже заданы, значения по умолчанию не потребовались."
+fi
+
 # Удаление устаревших сокетов zygote/usap перед запуском гостевого zygote_exec
 log "Очистка устаревших сокетов /dev/socket/zygote и usap_pool_primary..."
 rm -f /dev/socket/zygote /dev/socket/usap_pool_primary 2>/dev/null || true
