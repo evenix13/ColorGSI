@@ -470,10 +470,21 @@ public class MainActivity extends Activity {
         switchTab(TAB_HOME);
 
         trimUiConsoleLogIfOversized();
-        appendLog("=== ColorGSI v2.3.14 (OLED 4-Tab · " + hostDeviceLabel + " / " + hostOsName + ") ===");
+        appendLog("=== ColorGSI v" + getAppVersionName() + " (OLED 4-Tab · " + hostDeviceLabel + " / " + hostOsName + ") ===");
         appendLog("Изоляция: binder_bridge + приватный /data + VINTF-защита");
         updatePreparedBadgeUi();
         refreshPreflightIndicators(true);
+    }
+
+    private String getAppVersionName() {
+        try {
+            String ver = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (ver != null && !ver.trim().isEmpty()) {
+                return ver.trim();
+            }
+        } catch (Exception ignored) {
+        }
+        return "2.3.23";
     }
 
     @Override

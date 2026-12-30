@@ -305,6 +305,22 @@ for a in /apex/*; do
     # Если уже смонтирован из GSI (loop или flattened), то и базовое имя, и хостовые @version-ветки
     # привязываем к гостевому APEX, чтобы исключить смешивание ART/библиотек ColorOS 17 с GSI!
     base_clean="${base%%@*}"
+    base_norm="$base_clean"
+    case "$base_norm" in
+        com.google.android.*)
+            host_short="${base_norm#com.google.android.}"
+            case "$host_short" in
+                art|i18n|runtime|sdkext|conscrypt|tzdata|permission|wifi|tethering|mediaprovider|bt|btservices|nfcservices|extservices|cellbroadcast|adservices|appsearch|configinfrastructure|crashrecovery|devicelock|healthfitness|ipsec|media|media.swcodec|neuralnetworks|ondevicepersonalization|os.statsd|profiling|resolv|rkpd|scheduling|uwb)
+                    base_norm="com.android.${host_short}"
+                    ;;
+            esac
+            ;;
+    esac
+    if [ "$base_norm" != "$base_clean" ] && \
+       { [ -e "$NEWROOT/apex/$base_norm/apex_manifest.pb" ] || [ -e "$NEWROOT/apex/$base_norm/apex_manifest.json" ]; }; then
+        log "ИНФО: пропуск хостового APEX $base (гостевой $base_norm уже смонтирован)"
+        continue
+    fi
     if [ -e "$NEWROOT/apex/$base_clean/apex_manifest.pb" ] || [ -e "$NEWROOT/apex/$base_clean/apex_manifest.json" ]; then
         if [ "$base" = "$base_clean" ]; then
             continue
@@ -324,6 +340,23 @@ for a in /apex/*; do
     fi
 done
 log "Доподключено хостовых APEX-каталогов: $HOST_APEX_BOUND."
+
+# Удаление записей хостового com.google.android.cellbroadcast из приватной копии apex-info-list.xml,
+# если в госте уже смонтирован com.android.cellbroadcast (исключает Signature mismatch на HyperOS и др. GSI).
+if [ -f "$NEWROOT/apex/apex-info-list.xml" ] && \
+   { [ -e "$NEWROOT/apex/com.android.cellbroadcast/apex_manifest.pb" ] || \
+     [ -e "$NEWROOT/apex/com.android.cellbroadcast/apex_manifest.json" ]; } && \
+   grep -q 'com\.google\.android\.cellbroadcast' "$NEWROOT/apex/apex-info-list.xml" 2>/dev/null; then
+    _apex_xml_tmp="$NEWROOT/apex/apex-info-list.xml.tmp.$$"
+    if { grep -v 'com\.google\.android\.cellbroadcast' "$NEWROOT/apex/apex-info-list.xml" > "$_apex_xml_tmp" 2>/dev/null || true; } && \
+       [ -s "$_apex_xml_tmp" ]; then
+        chmod 644 "$_apex_xml_tmp" 2>/dev/null || true
+        mv -f "$_apex_xml_tmp" "$NEWROOT/apex/apex-info-list.xml" 2>/dev/null || rm -f "$_apex_xml_tmp" 2>/dev/null || true
+        log "ИНФО: удалены записи хостового com.google.android.cellbroadcast из apex-info-list.xml."
+    else
+        rm -f "$_apex_xml_tmp" 2>/dev/null || true
+    fi
+fi
 
 # Общая защита от дублей VINTF-манифестов между /apex/*/etc/vintf/*.xml и /system/etc/vintf/manifest/*.xml:
 # любой конфликт FqInstance в libvintf роняет загрузку всего framework-манифеста в servicemanager!
@@ -1512,18 +1545,25 @@ do
     _dx_val="${_dx_pair#*:}"
     _dx_cur="$(getprop "$_dx_key" 2>/dev/null || true)"
     if [ -z "$_dx_cur" ]; then
+        _dx_ok=0
         if [ -x /data/local/tmp/gsi_bin/resetprop ]; then
-            /data/local/tmp/gsi_bin/resetprop -n "$_dx_key" "$_dx_val" 2>/dev/null || \
-                /data/local/tmp/gsi_bin/resetprop "$_dx_key" "$_dx_val" 2>/dev/null || \
-                setprop "$_dx_key" "$_dx_val" 2>/dev/null || true
+            if /data/local/tmp/gsi_bin/resetprop -n "$_dx_key" "$_dx_val" 2>/dev/null || \
+               /data/local/tmp/gsi_bin/resetprop "$_dx_key" "$_dx_val" 2>/dev/null || \
+               setprop "$_dx_key" "$_dx_val" 2>/dev/null; then
+                _dx_ok=1
+            fi
         else
-            setprop "$_dx_key" "$_dx_val" 2>/dev/null || true
+            if setprop "$_dx_key" "$_dx_val" 2>/dev/null; then
+                _dx_ok=1
+            fi
         fi
-        DEXOPT_SET_COUNT=$((DEXOPT_SET_COUNT + 1))
-        if [ -z "$DEXOPT_SET_KEYS" ]; then
-            DEXOPT_SET_KEYS="$_dx_key"
-        else
-            DEXOPT_SET_KEYS="$DEXOPT_SET_KEYS,$_dx_key"
+        if [ "$_dx_ok" -eq 1 ]; then
+            DEXOPT_SET_COUNT=$((DEXOPT_SET_COUNT + 1))
+            if [ -z "$DEXOPT_SET_KEYS" ]; then
+                DEXOPT_SET_KEYS="$_dx_key"
+            else
+                DEXOPT_SET_KEYS="$DEXOPT_SET_KEYS,$_dx_key"
+            fi
         fi
     fi
 done

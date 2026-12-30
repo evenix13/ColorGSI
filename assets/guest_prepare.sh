@@ -160,7 +160,13 @@ extract_oem_apexes() {
                        "$ap_dir"/com.miui.*.apex "$ap_dir"/com.miui.*.capex \
                        "$ap_dir"/com.vivo.*.apex "$ap_dir"/com.vivo.*.capex \
                        "$ap_dir"/com.nothing.*.apex "$ap_dir"/com.nothing.*.capex \
-                       "$ap_dir"/com.meizu.*.apex "$ap_dir"/com.meizu.*.capex; do
+                       "$ap_dir"/com.meizu.*.apex "$ap_dir"/com.meizu.*.capex \
+                       "$ap_dir"/com.oplus.*.apex "$ap_dir"/com.oplus.*.capex \
+                       "$ap_dir"/com.oneplus.*.apex "$ap_dir"/com.oneplus.*.capex \
+                       "$ap_dir"/com.oppo.*.apex "$ap_dir"/com.oppo.*.capex \
+                       "$ap_dir"/com.nubia.*.apex "$ap_dir"/com.nubia.*.capex \
+                       "$ap_dir"/com.zte.*.apex "$ap_dir"/com.zte.*.capex \
+                       "$ap_dir"/com.motorola.*.apex "$ap_dir"/com.motorola.*.capex; do
             [ -f "$ap_file" ] || continue
             bname="$(basename "$ap_file")"
             aname="${bname%.capex}"
