@@ -206,7 +206,7 @@ if command -v logcat >/dev/null 2>&1; then
             AudioSystem:E AudioSystem-JNI:E \
             ExternalCaptureStateTracker:V SoundTriggerMiddlewareService:I \
             ANDR-PERF-LM:S HWCLightSensor:S RadioServiceIndication:S horae:S qsap_server:S \
-            bms_heating:S BTAudioLeAudioAIDL:S '*:E' \
+            bms_heating:S BTAudioLeAudioAIDL:S HyperOSCustFeatureResolve:S '*:E' \
             2>&1 | head -n 25000 > "$BOOT_LOGCAT_FILE"
     ) </dev/null >/dev/null 2>&1 &
     echo "$!" > "$BOOT_LOGCAT_PID"
@@ -418,7 +418,8 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                     /system/bin/svc power stayon true 2>/dev/null || true
                     /system/bin/settings put global device_provisioned 1 2>/dev/null || true
                     /system/bin/settings put secure user_setup_complete 1 2>/dev/null || true
-                    /system/bin/settings put system screen_brightness 200 2>/dev/null || true
+                    /system/bin/settings put system screen_brightness_mode 0 2>/dev/null || true
+                    /system/bin/settings put system screen_brightness 180 2>/dev/null || true
                     /system/bin/settings put system screen_off_timeout 1800000 2>/dev/null || true
                     /system/bin/cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural 2>/dev/null || true
                     /system/bin/settings put secure navigation_mode 2 2>/dev/null || true
@@ -431,7 +432,35 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                     sleep 1
                     /system/bin/am start -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null || true
                     /system/bin/sm mount "emulated;0" 2>/dev/null || true
+                    # Пробуждение экрана и фиксация ручной яркости сразу после активации Home
+                    timeout 5 /system/bin/cmd power wakeup 2>/dev/null || timeout 5 /system/bin/input keyevent 224 2>/dev/null || true
+                    timeout 5 /system/bin/settings put system screen_brightness_mode 0 2>/dev/null || true
+                    timeout 5 /system/bin/settings put system screen_brightness 180 2>/dev/null || true
+                    timeout 5 /system/bin/wm dismiss-keyguard 2>/dev/null || true
                 ' 2>/dev/null || true
+
+                # Прямое восстановление подсветки в sysfs-узле хоста, если она осталась < 200 (например 0)
+                HOST_BL_NODE="/sys/class/backlight/panel0-backlight/brightness"
+                HOST_BL_MAX_NODE="/sys/class/backlight/panel0-backlight/max_brightness"
+                if [ -r "$HOST_BL_NODE" ] && [ -w "$HOST_BL_NODE" ]; then
+                    cur_bl="$(cat "$HOST_BL_NODE" 2>/dev/null | tr -d '\r\n' || echo 0)"
+                    case "$cur_bl" in
+                        ''|*[!0-9]*) cur_bl=0 ;;
+                    esac
+                    if [ "$cur_bl" -lt 200 ]; then
+                        max_bl="$(cat "$HOST_BL_MAX_NODE" 2>/dev/null | tr -d '\r\n' || echo 0)"
+                        case "$max_bl" in
+                            ''|*[!0-9]*) max_bl=0 ;;
+                        esac
+                        if [ "$max_bl" -ge 400 ]; then
+                            target_bl="$((max_bl / 2))"
+                        else
+                            target_bl=1800
+                        fi
+                        echo "$target_bl" > "$HOST_BL_NODE" 2>/dev/null || true
+                        echo "$(date '+%F %T') [activator] Подсветка восстановлена: ${cur_bl} -> ${target_bl} (max=${max_bl})" >> "$ACT_LOG"
+                    fi
+                fi
                 echo "$(date '+%F %T') [activator] Готово: Home активирован! Собираем снимок UI-диагностики..." >> "$ACT_LOG"
 
                 # Спустя 10 секунд сохраняем снимок окон, подсветки, процессов и свежих ошибок SystemUI/Launcher
