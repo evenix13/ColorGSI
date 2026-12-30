@@ -421,8 +421,14 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                     /system/bin/settings put system screen_brightness_mode 0 2>/dev/null || true
                     /system/bin/settings put system screen_brightness 180 2>/dev/null || true
                     /system/bin/settings put system screen_off_timeout 1800000 2>/dev/null || true
-                    /system/bin/cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural 2>/dev/null || true
-                    /system/bin/settings put secure navigation_mode 2 2>/dev/null || true
+                    if timeout 5 /system/bin/pm list packages com.miui.home 2>/dev/null | grep -q "package:com.miui.home"; then
+                        # Выдаём разрешение INPUT_CONSUMER и отключаем жест-навбар, чтобы NavStubView не падал в цикле
+                        timeout 5 /system/bin/pm grant com.miui.home android.permission.INPUT_CONSUMER 2>/dev/null || true
+                        timeout 5 /system/bin/settings put global force_fsg_nav_bar 0 2>/dev/null || true
+                    else
+                        /system/bin/cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural 2>/dev/null || true
+                        /system/bin/settings put secure navigation_mode 2 2>/dev/null || true
+                    fi
                     /system/bin/settings put global adb_enabled 1 2>/dev/null || true
                     /system/bin/locksettings set-disabled true 2>/dev/null || true
                     /system/bin/wm dismiss-keyguard 2>/dev/null || true

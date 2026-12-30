@@ -525,7 +525,7 @@ echo "[prepare] Генерация фонового скрипта ensure_app_st
 cat > "$BIN_DIR/ensure_app_storage.sh" <<'EOF'
 #!/system/bin/sh
 # Фоновый сторож каталогов приложений: в первые 60 секунд загрузки проверяет packages.list
-# каждые 2 секунды (чтобы SystemUI и Launcher3 сразу получили свои реальные UID!),
+# каждые 10 секунд (пропуская скан, если размер/mtime файла не изменились после прошлого прохода),
 # затем каждые 15 секунд выравнивает /data/data/<pkg>, /data/user_de/0/<pkg> и /data/misc/profiles/cur/0/<pkg>.
 
 PID_FILE="/data/local/tmp/ensure_app_storage.pid"
@@ -533,51 +533,56 @@ PKGLIST="/data/system/packages.list"
 echo "$$" > "$PID_FILE"
 
 round=0
+last_sig=""
 while true; do
     if [ -r "$PKGLIST" ]; then
-        while read -r pkg uid debug dir seinfo gids; do
-            [ -n "$pkg" ] || continue
-            [ "$pkg" = "com.android.sdksandbox" ] && continue
-            case "$dir" in null|none) continue ;; esac
-            case "$uid" in ''|*[!0-9]*) continue ;; esac
+        cur_sig="$(stat -c '%s:%Y' "$PKGLIST" 2>/dev/null || echo '')"
+        if [ -z "$last_sig" ] || [ -z "$cur_sig" ] || [ "$cur_sig" != "$last_sig" ]; then
+            last_sig="$cur_sig"
+            while read -r pkg uid debug dir seinfo gids; do
+                [ -n "$pkg" ] || continue
+                [ "$pkg" = "com.android.sdksandbox" ] && continue
+                case "$dir" in null|none) continue ;; esac
+                case "$uid" in ''|*[!0-9]*) continue ;; esac
 
-            for base in /data/data /data/user_de/0; do
-                target="$base/$pkg"
-                if [ ! -d "$target" ]; then
-                    mkdir -p "$target" 2>/dev/null || true
-                    chown "${uid}:${uid}" "$target" 2>/dev/null || true
-                    chmod 700 "$target" 2>/dev/null || true
-                else
-                    cur_uid="$(stat -c %u "$target" 2>/dev/null || echo '')"
-                    if [ -n "$cur_uid" ] && [ "$cur_uid" != "$uid" ]; then
-                        chown -R "${uid}:${uid}" "$target" 2>/dev/null || true
+                for base in /data/data /data/user_de/0; do
+                    target="$base/$pkg"
+                    if [ ! -d "$target" ]; then
+                        mkdir -p "$target" 2>/dev/null || true
+                        chown "${uid}:${uid}" "$target" 2>/dev/null || true
                         chmod 700 "$target" 2>/dev/null || true
-                        if [ "$uid" -ge 10000 ]; then
-                            cache_gid=$((uid + 10000))
-                            for cdir in "$target/cache" "$target/code_cache"; do
-                                if [ -d "$cdir" ] && [ ! -L "$cdir" ]; then
-                                    chown -R "${uid}:${cache_gid}" "$cdir" 2>/dev/null || true
-                                    chmod 2771 "$cdir" 2>/dev/null || true
-                                fi
-                            done
+                    else
+                        cur_uid="$(stat -c %u "$target" 2>/dev/null || echo '')"
+                        if [ -n "$cur_uid" ] && [ "$cur_uid" != "$uid" ]; then
+                            chown -R "${uid}:${uid}" "$target" 2>/dev/null || true
+                            chmod 700 "$target" 2>/dev/null || true
+                            if [ "$uid" -ge 10000 ]; then
+                                cache_gid=$((uid + 10000))
+                                for cdir in "$target/cache" "$target/code_cache"; do
+                                    if [ -d "$cdir" ] && [ ! -L "$cdir" ]; then
+                                        chown -R "${uid}:${cache_gid}" "$cdir" 2>/dev/null || true
+                                        chmod 2771 "$cdir" 2>/dev/null || true
+                                    fi
+                                done
+                            fi
                         fi
                     fi
-                fi
-            done
+                done
 
-            prof="/data/misc/profiles/cur/0/$pkg"
-            if [ -d "$prof" ]; then
-                cur_puid="$(stat -c %u "$prof" 2>/dev/null || echo '')"
-                if [ -n "$cur_puid" ] && [ "$cur_puid" != "$uid" ]; then
-                    chown -R "${uid}:${uid}" "$prof" 2>/dev/null || true
-                    chmod 700 "$prof" 2>/dev/null || true
+                prof="/data/misc/profiles/cur/0/$pkg"
+                if [ -d "$prof" ]; then
+                    cur_puid="$(stat -c %u "$prof" 2>/dev/null || echo '')"
+                    if [ -n "$cur_puid" ] && [ "$cur_puid" != "$uid" ]; then
+                        chown -R "${uid}:${uid}" "$prof" 2>/dev/null || true
+                        chmod 700 "$prof" 2>/dev/null || true
+                    fi
                 fi
-            fi
-        done < "$PKGLIST"
+            done < "$PKGLIST"
+        fi
     fi
     round=$((round + 1))
-    if [ "$round" -lt 30 ]; then
-        sleep 2
+    if [ "$round" -lt 6 ]; then
+        sleep 10
     else
         sleep 15
     fi
