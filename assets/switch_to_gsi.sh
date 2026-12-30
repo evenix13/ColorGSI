@@ -142,6 +142,10 @@ set_mem_prop sys.rescue_boot_count 0
 set_mem_prop audio.offload.disable 1
 set_mem_prop audio.deep_buffer.media false
 chmod 666 /dev/socket/dnsproxyd 2>/dev/null || true
+chmod 666 /dev/socket/fwmarkd 2>/dev/null || true
+if ip link show tun0 >/dev/null 2>&1; then
+    sw_log "ВНИМАНИЕ: на хосте активен VPN (tun0) — может блокировать интернет в госте!"
+fi
 
 # Изоляция аппаратных слотов Weaver хоста: создаём для гостя частную карту /metadata/password_slots/slot_map,
 # помечая слоты ColorOS (0..15 + все используемые хостом) как занятые другой ОС.
@@ -202,7 +206,9 @@ if command -v logcat >/dev/null 2>&1; then
         logcat -v time \
             Zygote:V Zygote64:V AndroidRuntime:E SystemServer:I PackageManager:W ActivityManager:I \
             Watchdog:I SystemUI:W WindowManager:W DisplayManagerService:W linker:E art:W \
+            ConnectivityService:I NetworkMonitor:I NetworkStack:I DnsResolver:I \
             SurfaceFlinger:S AString:S libbinder.Parcel:S MediaCodecList:S ArtService:S Parcel:S \
+            SQLiteLog:S SQLiteDatabase:S \
             AudioSystem:E AudioSystem-JNI:E \
             ExternalCaptureStateTracker:V SoundTriggerMiddlewareService:I \
             ANDR-PERF-LM:S HWCLightSensor:S RadioServiceIndication:S horae:S qsap_server:S \
@@ -504,9 +510,13 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                     echo "--- Network diagnostics (read-only) ---"
                     timeout 5 ip addr show wlan0 2>/dev/null || true
                     timeout 5 ip route show table all 2>/dev/null | head -n 40 || true
+                    timeout 5 ip rule show 2>/dev/null | head -n 40 || true
+                    ls -l /dev/socket/dnsproxyd /dev/socket/fwmarkd 2>/dev/null || true
                     echo "net.dns1=$(timeout 5 getprop net.dns1 2>/dev/null || true)"
                     echo "net.dns2=$(timeout 5 getprop net.dns2 2>/dev/null || true)"
                     echo "captive_portal_mode=$(timeout 5 "$BB" nsenter -t "$SS_PID" -m /system/bin/sh -c 'if [ -s /data/local/tmp/gsi_classpath.rc ]; then while read -r kw k v; do [ "$kw" = "export" ] && [ -n "$k" ] && [ -n "$v" ] && export "$k=$v"; done < /data/local/tmp/gsi_classpath.rc; fi; /system/bin/settings get global captive_portal_mode' 2>/dev/null || timeout 5 settings get global captive_portal_mode 2>/dev/null || true)"
+                    echo "--- Connectivity service ---"
+                    (timeout 5 "$BB" nsenter -t "$SS_PID" -m /system/bin/dumpsys connectivity 2>/dev/null || timeout 5 dumpsys connectivity 2>/dev/null || true) | head -n 60 || true
                 } > "$DIAG_LOG" 2>&1
 
                 # Останавливаем фоновый сбор boot logcat после снимка
