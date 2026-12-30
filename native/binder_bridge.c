@@ -472,6 +472,7 @@ static int translate(int src, const struct binder_transaction_data *tr, pbuf_t *
 
 static void stub_reply(int ctx, node_t *nd, struct binder_transaction_data *tr) {
     if (tr->flags & TF_ONE_WAY) return;
+    static uint32_t boot_stub_logs = 0;
     pbuf_t p = {0};
     if (tr->code == PING_TRANSACTION) {
         send_reply(ctx, &p, 0, 0);
@@ -481,9 +482,17 @@ static void stub_reply(int ctx, node_t *nd, struct binder_transaction_data *tr) 
     } else if (nd->answers) {
         pb_i32(&p, nd->answer);
         send_reply(ctx, &p, 0, 0);
+    } else if (nd->stub && !strcmp(nd->stub, "android.hardware.boot.IBootControl") && tr->code == 8u) {
+        if (__atomic_load_n(&boot_stub_logs, __ATOMIC_RELAXED) < 8 &&
+            __atomic_fetch_add(&boot_stub_logs, 1, __ATOMIC_RELAXED) < 8) {
+            LOG("stub %s: no-op markBootSuccessful (code %u)", nd->stub, tr->code);
+        } else {
+            VLOG("stub %s: no-op markBootSuccessful (code %u)", nd->stub, tr->code);
+        }
+        pb_i32(&p, 0);
+        send_reply(ctx, &p, 0, 0);
     } else {
         if (nd->stub && !strcmp(nd->stub, "android.hardware.boot.IBootControl")) {
-            static uint32_t boot_stub_logs = 0;
             if (__atomic_load_n(&boot_stub_logs, __ATOMIC_RELAXED) < 8 &&
                 __atomic_fetch_add(&boot_stub_logs, 1, __ATOMIC_RELAXED) < 8) {
                 LOG("stub %s: refusing code %u", nd->stub, tr->code);
