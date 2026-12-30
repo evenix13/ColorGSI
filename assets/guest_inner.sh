@@ -1301,9 +1301,66 @@ if [ -x /system/bin/vold ]; then
         --fsck_context=u:r:fsck:s0 \
         --fsck_untrusted_context=u:r:fsck_untrusted:s0 \
         > /data/local/tmp/gsi_vold.log 2>&1 &
-    echo "$!" > /data/local/tmp/gsi_vold.pid
-    log "Гостевой vold PID=$!"
-    sleep 1
+    VOLD_PID="$!"
+    echo "$VOLD_PID" > /data/local/tmp/gsi_vold.pid
+    log "Гостевой vold PID=$VOLD_PID"
+
+    # Ожидаем регистрации гостевого vold в servicemanager (без ложного срабатывания на "not found")
+    VOLD_READY=0
+    if [ -x /system/bin/service ]; then
+        VOLD_MAX_ITER=5
+        VOLD_USE_USLEEP=0
+        if [ -n "${BB:-}" ] && [ -x "$BB" ]; then
+            VOLD_MAX_ITER=25
+            VOLD_USE_USLEEP=1
+        fi
+        i=0
+        while [ "$i" -lt "$VOLD_MAX_ITER" ]; do
+            if ! kill -0 "$VOLD_PID" 2>/dev/null; then
+                break
+            fi
+            SVC_VOLD="$(/system/bin/service check vold 2>/dev/null || true)"
+            case "$SVC_VOLD" in
+                *"not found"*) ;;
+                *"found"*)
+                    VOLD_READY=1
+                    break
+                    ;;
+            esac
+            i=$((i + 1))
+            if [ "$VOLD_USE_USLEEP" -eq 1 ]; then
+                if ! "$BB" usleep 200000 2>/dev/null; then
+                    VOLD_USE_USLEEP=0
+                    VOLD_MAX_ITER=5
+                    sleep 1
+                fi
+            else
+                sleep 1
+            fi
+        done
+    else
+        sleep 1
+        if kill -0 "$VOLD_PID" 2>/dev/null; then
+            VOLD_READY=1
+        fi
+    fi
+
+    # Безопасная проверка checkpoint-подсистемы (без вызова prepareCheckpoint)
+    if [ "$VOLD_READY" -eq 1 ] && [ -x /system/bin/vdc ] && kill -0 "$VOLD_PID" 2>/dev/null; then
+        VDC_RC=0
+        if command -v timeout >/dev/null 2>&1; then
+            VDC_CP_OUT="$(timeout 5 /system/bin/vdc checkpoint needsCheckpoint 2>&1)" || VDC_RC=$?
+        else
+            VDC_CP_OUT="$(/system/bin/vdc checkpoint needsCheckpoint 2>&1)" || VDC_RC=$?
+        fi
+        if [ "$VDC_RC" -eq 0 ]; then
+            log "OK: vdc checkpoint needsCheckpoint -> ${VDC_CP_OUT:-ok}"
+        else
+            log "ПРЕДУПРЕЖДЕНИЕ: vdc checkpoint needsCheckpoint вернул ошибку (код $VDC_RC, не фатально): ${VDC_CP_OUT:-err}"
+        fi
+    elif [ "$VOLD_READY" -ne 1 ]; then
+        log "ПРЕДУПРЕЖДЕНИЕ: гостевой vold (PID=$VOLD_PID) не зарегистрировался в servicemanager."
+    fi
 fi
 
 if [ -x /system/bin/wificond ]; then
