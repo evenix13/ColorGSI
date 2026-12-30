@@ -232,7 +232,7 @@ fi
 echo "[prepare] Настройка изолированного гостевого /data в $GUEST_DATA_DIR..."
 for d in \
     adb anr apex app app-asec app-ephemeral app-lib app-private app-staging \
-    backup bbkcore cache dalvik-cache/arm64 flyme incremental local/tmp \
+    backup bbkcore cache dalvik-cache/arm64 data flyme incremental local/tmp \
     media/0/Android/data media/0/Android/obb media/0/Android/media \
     media/0/DCIM media/0/Download media/0/Documents media/0/Pictures/Screenshots \
     misc/adb misc/apexdata misc/apexdata/com.android.tethering/netstats misc/bluedroid misc/bluetooth misc/credstore misc/flyme \
@@ -271,41 +271,33 @@ migrate_dir_merge() {
     done
 }
 
-# Гарантируем, что guest_data/user/0 — РЕАЛЬНЫЙ каталог, а guest_data/data — ОТНОСИТЕЛЬНЫЙ симлинк user/0.
-# Это одновременно устраняет ошибку vold_prepare_subdirs (E/cutils: Not a directory: /data/user/0)
-# и исключает ошибку EXDEV в гостевом installd (НЕ абсолютный /data/user/0, чтобы не ссылаться на хост).
-if [ -L "$GUEST_DATA_DIR/user/0" ]; then
-    rm -f "$GUEST_DATA_DIR/user/0"
-elif [ -e "$GUEST_DATA_DIR/user/0" ] && [ ! -d "$GUEST_DATA_DIR/user/0" ]; then
+# Гарантируем, что guest_data/data и guest_data/user/0 — ОБА РЕАЛЬНЫЕ каталоги.
+# Внутри гостевого mount namespace guest_inner.sh выполняет mount --bind /data/data /data/user/0
+# (как на самом хосте). Это одновременно устраняет:
+# - ошибку vold_prepare_subdirs (ENOTDIR: Not a directory: /data/user/0) из r48;
+# - ошибку Zygote/webview_zygote (ELOOP: Too many symbolic links encountered: /data/data) из r49.
+if [ -L "$GUEST_DATA_DIR/data" ] || { [ -e "$GUEST_DATA_DIR/data" ] && [ ! -d "$GUEST_DATA_DIR/data" ]; }; then
+    rm -f "$GUEST_DATA_DIR/data"
+fi
+mkdir -p "$GUEST_DATA_DIR/data"
+
+if [ -L "$GUEST_DATA_DIR/user/0" ] || { [ -e "$GUEST_DATA_DIR/user/0" ] && [ ! -d "$GUEST_DATA_DIR/user/0" ]; }; then
     rm -f "$GUEST_DATA_DIR/user/0"
 fi
 mkdir -p "$GUEST_DATA_DIR/user/0"
 
-if [ -d "$GUEST_DATA_DIR/data" ] && [ ! -L "$GUEST_DATA_DIR/data" ]; then
-    echo "[prepare] Миграция каталога $GUEST_DATA_DIR/data -> $GUEST_DATA_DIR/user/0 + симлинк user/0..."
-    if awk -v p="$GUEST_DATA_DIR/data" '$2 == p || index($2, p "/") == 1 { found=1 } END { exit !found }' /proc/mounts 2>/dev/null; then
-        echo "[prepare] ПРЕДУПРЕЖДЕНИЕ: под $GUEST_DATA_DIR/data обнаружена точка монтирования — каталог не удалён."
-    else
-        MIGRATE_OK=1
-        migrate_dir_merge "$GUEST_DATA_DIR/data" "$GUEST_DATA_DIR/user/0"
-        if [ "$MIGRATE_OK" -eq 1 ] && rmdir "$GUEST_DATA_DIR/data" 2>/dev/null; then
-            :
-        else
-            backup_dir="$GUEST_DATA_DIR/data.bak.$$"
-            echo "[prepare] ПРЕДУПРЕЖДЕНИЕ: неполная миграция $GUEST_DATA_DIR/data — остаток перемещён в $backup_dir (данные сохранены)."
-            mv "$GUEST_DATA_DIR/data" "$backup_dir" 2>/dev/null || true
-        fi
+if awk -v p="$GUEST_DATA_DIR/user/0" '$2 == p || index($2, p "/") == 1 { found=1 } END { exit !found }' /proc/mounts 2>/dev/null; then
+    echo "[prepare] ИНФО: под $GUEST_DATA_DIR/user/0 уже есть точка монтирования — миграция пропущена."
+elif [ -n "$(ls -A "$GUEST_DATA_DIR/user/0" 2>/dev/null || true)" ]; then
+    echo "[prepare] Обратная миграция каталога $GUEST_DATA_DIR/user/0 -> $GUEST_DATA_DIR/data..."
+    MIGRATE_OK=1
+    migrate_dir_merge "$GUEST_DATA_DIR/user/0" "$GUEST_DATA_DIR/data"
+    if [ "$MIGRATE_OK" -ne 1 ]; then
+        backup_dir="$GUEST_DATA_DIR/user_0.bak.$$"
+        echo "[prepare] ПРЕДУПРЕЖДЕНИЕ: неполная миграция $GUEST_DATA_DIR/user/0 — остаток перемещён в $backup_dir (данные сохранены)."
+        mv "$GUEST_DATA_DIR/user/0" "$backup_dir" 2>/dev/null || true
+        mkdir -p "$GUEST_DATA_DIR/user/0"
     fi
-elif [ -L "$GUEST_DATA_DIR/data" ]; then
-    cur_data_lnk="$(readlink "$GUEST_DATA_DIR/data" 2>/dev/null || true)"
-    if [ "$cur_data_lnk" != "user/0" ]; then
-        rm -f "$GUEST_DATA_DIR/data"
-    fi
-elif [ -e "$GUEST_DATA_DIR/data" ]; then
-    rm -f "$GUEST_DATA_DIR/data"
-fi
-if [ ! -L "$GUEST_DATA_DIR/data" ] && [ ! -e "$GUEST_DATA_DIR/data" ]; then
-    ln -s user/0 "$GUEST_DATA_DIR/data"
 fi
 
 # Не предсоздаём каталоги SystemUI/Launcher3 с чужим UID 1000 — собственный гостевой installd
@@ -321,7 +313,7 @@ fi
 chown 1000:1000 "$GUEST_DATA_DIR" 2>/dev/null || true
 chmod 0771 "$GUEST_DATA_DIR" 2>/dev/null || true
 for d in \
-    anr app app-staging dalvik-cache dalvik-cache/arm64 incremental property resource-cache rollback ss \
+    anr app app-staging dalvik-cache dalvik-cache/arm64 data incremental property resource-cache rollback ss \
     system system_ce system_ce/0 system_de system_de/0 \
     misc misc/apexdata misc/apexdata/com.android.tethering misc/apexdata/com.android.tethering/netstats \
     misc/profiles misc/profiles/cur misc/profiles/cur/0 misc/profiles/ref misc/profiles/ref/0 \
@@ -347,12 +339,12 @@ if [ -f "$GUEST_DATA_DIR/misc/adb/adb_keys" ]; then
 fi
 chown -R 1023:1023 "$GUEST_DATA_DIR/media" 2>/dev/null || true
 
-# Переразметка SELinux-контекстов внутри гостевого /data (без рекурсии по misc и без перехода по симлинку data)
+# Переразметка SELinux-контекстов внутри гостевого /data (без рекурсии по misc)
 echo "[prepare] Применение SELinux-меток в гостевом /data..."
 if command -v chcon >/dev/null 2>&1; then
     chcon u:object_r:system_data_file:s0 "$GUEST_DATA_DIR" 2>/dev/null || true
     for d in \
-        system system_ce system_ce/0 system_de system_de/0 \
+        data system system_ce system_ce/0 system_de system_de/0 \
         misc misc/apexdata misc/apexdata/com.android.tethering misc/apexdata/com.android.tethering/netstats \
     misc/profiles misc/profiles/cur misc/profiles/cur/0 misc/profiles/ref misc/profiles/ref/0 \
         misc_ce misc_ce/0 misc_de misc_de/0 anr dalvik-cache local resource-cache app rollback incremental \
@@ -362,7 +354,7 @@ if command -v chcon >/dev/null 2>&1; then
     if [ ! -f "$GUEST_DATA_DIR/system/packages.list" ]; then
         chcon -R u:object_r:system_data_file:s0 "$GUEST_DATA_DIR/system" "$GUEST_DATA_DIR/system_ce" "$GUEST_DATA_DIR/system_de" 2>/dev/null || true
     fi
-    for app_sub in "$GUEST_DATA_DIR/user/0"/* "$GUEST_DATA_DIR/user_de/0"/*; do
+    for app_sub in "$GUEST_DATA_DIR/data"/* "$GUEST_DATA_DIR/user_de/0"/*; do
         [ -d "$app_sub" ] && [ ! -L "$app_sub" ] || continue
         chcon -R u:object_r:app_data_file:s0 "$app_sub" 2>/dev/null || true
     done
@@ -391,7 +383,7 @@ if [ -r "$GUEST_DATA_DIR/system/packages.list" ]; then
         case "$dir" in null|none) continue ;; esac
         case "$uid" in ''|*[!0-9]*) continue ;; esac
         for target in \
-            "$GUEST_DATA_DIR/user/0/$pkg" \
+            "$GUEST_DATA_DIR/data/$pkg" \
             "$GUEST_DATA_DIR/user_de/0/$pkg" \
             "$GUEST_DATA_DIR/misc/profiles/cur/0/$pkg"; do
             if [ -d "$target" ] && [ ! -L "$target" ]; then

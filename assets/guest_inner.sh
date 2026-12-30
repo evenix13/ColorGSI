@@ -1185,44 +1185,44 @@ migrate_dir_merge() {
     done
 }
 
-# Настройка /data_mirror и /data/user/0 (реальный каталог /data/user/0 + относительный симлинк /data/data -> user/0).
-# Это одновременно устраняет ошибку vold_prepare_subdirs (E/cutils: Not a directory: /data/user/0)
-# и исключает ошибку EXDEV (Cross-device link) в гостевом installd вместо bind-mount.
-log "Настройка /data_mirror и /data/user/0 (/data/data -> user/0)..."
-if [ -L /data/user/0 ]; then
-    rm -f /data/user/0
-elif [ -e /data/user/0 ] && [ ! -d /data/user/0 ]; then
+# Настройка /data_mirror, /data/data и /data/user/0 (ОБА реальные каталоги + mount --bind /data/data /data/user/0).
+# Это повторяет схему хоста и одновременно устраняет:
+# - ошибку vold_prepare_subdirs (ENOTDIR: Not a directory: /data/user/0) из r48;
+# - ошибку Zygote/webview_zygote (ELOOP: Too many symbolic links encountered: /data/data) из r49.
+log "Настройка /data_mirror, /data/data и /data/user/0 (bind-mount /data/data -> /data/user/0)..."
+if [ -L /data/data ] || { [ -e /data/data ] && [ ! -d /data/data ]; }; then
+    rm -f /data/data
+fi
+mkdir -p /data/data
+
+if [ -L /data/user/0 ] || { [ -e /data/user/0 ] && [ ! -d /data/user/0 ]; }; then
     rm -f /data/user/0
 fi
 mkdir -p /data/user /data/user/0 /data/user_de/0 /data/misc_ce/0 /data/misc_de/0 /data/misc/profiles/cur /data/misc/profiles/ref
-chown 1000:1000 /data/user /data/user/0 2>/dev/null || true
-chmod 0771 /data/user /data/user/0 2>/dev/null || true
+chown 1000:1000 /data/data /data/user /data/user/0 2>/dev/null || true
+chmod 0771 /data/data /data/user /data/user/0 2>/dev/null || true
 
-if [ -d /data/data ] && [ ! -L /data/data ]; then
-    log "Миграция содержимого каталога /data/data -> /data/user/0..."
-    if awk -v p="/data/data" '$2 == p || index($2, p "/") == 1 { found=1 } END { exit !found }' /proc/mounts 2>/dev/null; then
-        log "ПРЕДУПРЕЖДЕНИЕ: под /data/data обнаружена точка монтирования — каталог не удалён."
-    else
+if awk -v p="/data/user/0" '$2 == p || index($2, p "/") == 1 { found=1 } END { exit !found }' /proc/mounts 2>/dev/null; then
+    log "ИНФО: /data/user/0 уже смонтирован — миграция и повторный bind-mount пропущены."
+else
+    if [ -n "$(ls -A /data/user/0 2>/dev/null || true)" ]; then
+        log "Обратная миграция содержимого каталога /data/user/0 -> /data/data..."
         MIGRATE_OK=1
-        migrate_dir_merge /data/data /data/user/0
-        if [ "$MIGRATE_OK" -eq 1 ] && rmdir /data/data 2>/dev/null; then
-            :
-        else
-            backup_dir="/data/data.bak.$$"
-            log "ПРЕДУПРЕЖДЕНИЕ: неполная миграция /data/data — остаток перемещён в $backup_dir (данные сохранены)."
-            mv /data/data "$backup_dir" 2>/dev/null || true
+        migrate_dir_merge /data/user/0 /data/data
+        if [ "$MIGRATE_OK" -ne 1 ]; then
+            backup_dir="/data/user_0.bak.$$"
+            log "ПРЕДУПРЕЖДЕНИЕ: неполная миграция /data/user/0 — остаток перемещён в $backup_dir (данные сохранены)."
+            mv /data/user/0 "$backup_dir" 2>/dev/null || true
+            mkdir -p /data/user/0
+            chown 1000:1000 /data/user/0 2>/dev/null || true
+            chmod 0771 /data/user/0 2>/dev/null || true
         fi
     fi
-elif [ -L /data/data ]; then
-    cur_data_lnk="$(readlink /data/data 2>/dev/null || true)"
-    if [ "$cur_data_lnk" != "user/0" ]; then
-        rm -f /data/data
+    if BIND_ERR="$("$BB" mount --bind /data/data /data/user/0 2>&1)"; then
+        log "OK: bind-mount /data/data -> /data/user/0 выполнен."
+    else
+        log "ОШИБКА: не удалось выполнить bind-mount /data/data -> /data/user/0: ${BIND_ERR:-ошибка}"
     fi
-elif [ -e /data/data ]; then
-    rm -f /data/data
-fi
-if [ ! -L /data/data ] && [ ! -e /data/data ]; then
-    ln -s user/0 /data/data
 fi
 
 "$BB" mount -t tmpfs -o mode=755 tmpfs /data_mirror 2>/dev/null || true
@@ -1231,7 +1231,7 @@ mkdir -p /data_mirror/data_de/null/0 /data_mirror/data_ce/null/0 \
     /data_mirror/cur_profiles /data_mirror/ref_profiles
 chmod -R 777 /data_mirror
 "$BB" mount --bind /data/user_de/0 /data_mirror/data_de/null/0 2>/dev/null || true
-"$BB" mount --bind /data/user/0 /data_mirror/data_ce/null/0 2>/dev/null || true
+"$BB" mount --bind /data/data /data_mirror/data_ce/null/0 2>/dev/null || true
 "$BB" mount --bind /data/misc_ce/0 /data_mirror/misc_ce/null/0 2>/dev/null || true
 "$BB" mount --bind /data/misc_de/0 /data_mirror/misc_de/null/0 2>/dev/null || true
 "$BB" mount --bind /data/misc/profiles/cur /data_mirror/cur_profiles 2>/dev/null || true

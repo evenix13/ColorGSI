@@ -161,6 +161,15 @@ fi
 
 # 3. Размонтирование всех bind-точек и loop-образов под /data/local/tmp/gsi_stage в обратном порядке
 echo "[return] Размонтирование bind-точек внутри $STAGE_DIR..."
+GUEST_USER0_MP="$STAGE_DIR/guest_data/user/0"
+if awk -v mp="$GUEST_USER0_MP" '$2 == mp {found=1} END {exit !found}' /proc/mounts 2>/dev/null; then
+    echo "[return]   защитное umount -> $GUEST_USER0_MP"
+    if [ -n "$BB" ]; then
+        "$BB" umount "$GUEST_USER0_MP" 2>/dev/null || "$BB" umount -l "$GUEST_USER0_MP" 2>/dev/null || true
+    else
+        umount "$GUEST_USER0_MP" 2>/dev/null || umount -l "$GUEST_USER0_MP" 2>/dev/null || true
+    fi
+fi
 MOUNTS="$(awk -v base="$STAGE_DIR" 'index($2, base) == 1 {print $2}' /proc/mounts 2>/dev/null | sort -r || true)"
 for mp in $MOUNTS; do
     echo "[return]   umount -> $mp"
