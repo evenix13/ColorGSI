@@ -298,7 +298,7 @@ for a in /apex/*; do
     [ -d "$a" ] || continue
     base="$(basename "$a")"
     case "$base" in
-        *oplus*|*oppo*|*realme*|*heytap*|*xiaomi*|*miui*|*vivo*|*iqoo*|*nothing*|*meizu*|*motorola*)
+        *oplus*|*oppo*|*realme*|*heytap*|*xiaomi*|*miui*|*vivo*|*iqoo*|*nothing*|*meizu*|*motorola*|com.android.cellbroadcast*|com.google.android.cellbroadcast*)
             continue
             ;;
     esac
