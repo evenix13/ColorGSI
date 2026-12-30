@@ -427,6 +427,8 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                         timeout 5 /system/bin/pm grant com.miui.home android.permission.INPUT_CONSUMER 2>/dev/null || true
                         timeout 5 /system/bin/settings put global force_fsg_nav_bar 0 2>/dev/null || true
                         timeout 5 /system/bin/settings put secure navigation_mode 0 2>/dev/null || true
+                        # Отключаем FallbackHome, чтобы окно «Just a sec...» не перекрывало рабочий стол HyperOS
+                        timeout 5 /system/bin/pm disable --user 0 com.android.settings/.FallbackHome 2>/dev/null || true
                         timeout 5 /system/bin/cmd package set-home-activity com.miui.home/.launcher.Launcher 2>/dev/null || true
                         # Явно запускаем лаунчер, чтобы сразу заменить FallbackHome после сброса force_fsg_nav_bar
                         timeout 5 /system/bin/am start -n com.miui.home/.launcher.Launcher 2>/dev/null || true
