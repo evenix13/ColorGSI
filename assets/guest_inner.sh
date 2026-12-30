@@ -866,14 +866,16 @@ for bp_path in /sys/fs/bpf/netd_shared \
 done
 
 # Приватный оверлей /sys/fs/bpf/netd_shared для гостя (хост никогда не затрагивается):
-# создаём приватный bpffs с 4 гостевыми картами и собираем tmpfs-обёртку, чтобы обойти
-# отсутствующие карты (ENOENT) и ограничительные DAC-права хоста (EACCES) в BpfNetMaps/BpfInterfaceMapHelper.
+# создаём приватный bpffs и подменяем только отсутствующие на хосте карты (ENOENT)
+# или карты с закрытым битом чтения для others (EACCES, например 0460/0060/000/400),
+# сохраняя живые читаемые карты хоста в tmpfs-обёртке для BpfNetMaps/BpfInterfaceMapHelper.
 if [ -d /sys/fs/bpf/netd_shared ] && [ -x /data/local/tmp/gsi_bin/bpf_map_pin ]; then
     BPF_PRIV="/data/local/tmp/gsi_bpf"
     BPF_STAGE="/data/local/tmp/gsi_netd_shared"
     "$BB" mkdir -p "$BPF_PRIV" 2>/dev/null || true
     if BPF_MNT_ERR="$("$BB" mount -t bpf -o nodev,noexec,nosuid bpf "$BPF_PRIV" 2>&1)"; then
         BPF_PRIV_MAPS=""
+        BPF_KEPT_LIVE=""
         for spec in \
             "map_netd_uid_permission_map:4:1:5000:1" \
             "map_netd_configuration_map:4:4:2:2" \
@@ -897,6 +899,25 @@ if [ -d /sys/fs/bpf/netd_shared ] && [ -x /data/local/tmp/gsi_bin/bpf_map_pin ];
             mrest="${mrest#*:}"
             me="${mrest%%:*}"
             mt="${mrest#*:}"
+            host_map="/sys/fs/bpf/netd_shared/$mname"
+            need_priv=0
+            if [ ! -e "$host_map" ]; then
+                need_priv=1
+            else
+                host_mode="$(stat -c '%a' "$host_map" 2>/dev/null || "$BB" stat -c '%a' "$host_map" 2>/dev/null || echo "")"
+                case "$host_mode" in
+                    *[4567])
+                        need_priv=0
+                        ;;
+                    *)
+                        need_priv=1
+                        ;;
+                esac
+            fi
+            if [ "$need_priv" -eq 0 ]; then
+                BPF_KEPT_LIVE="${BPF_KEPT_LIVE:+$BPF_KEPT_LIVE }$mname"
+                continue
+            fi
             mpin="$BPF_PRIV/$mname"
             if BPF_PIN_ERR="$(/data/local/tmp/gsi_bin/bpf_map_pin "$mpin" "$mk" "$mv" "$me" "$mt" 2>&1)" && [ -e "$mpin" ]; then
                 chown 0:1000 "$mpin" 2>/dev/null || true
@@ -906,6 +927,7 @@ if [ -d /sys/fs/bpf/netd_shared ] && [ -x /data/local/tmp/gsi_bin/bpf_map_pin ];
                 log "ПРЕДУПРЕЖДЕНИЕ [BPF]: bpf_map_pin не смог создать $mpin: ${BPF_PIN_ERR:-ошибка}"
             fi
         done
+        log "Статус BPF-карт: kept_live=[${BPF_KEPT_LIVE:-нет}]; priv_created=[${BPF_PRIV_MAPS:-нет}]"
         if [ -n "$BPF_PRIV_MAPS" ]; then
             "$BB" mkdir -p "$BPF_STAGE" 2>/dev/null || true
             if BPF_STAGE_ERR="$("$BB" mount -t tmpfs -o mode=755 tmpfs "$BPF_STAGE" 2>&1)"; then
@@ -935,7 +957,7 @@ if [ -d /sys/fs/bpf/netd_shared ] && [ -x /data/local/tmp/gsi_bin/bpf_map_pin ];
                 if [ -n "$BPF_MOUNTED_MAPS" ]; then
                     chmod 0755 "$BPF_STAGE" 2>/dev/null || true
                     if BPF_OVL_ERR="$("$BB" mount --rbind "$BPF_STAGE" /sys/fs/bpf/netd_shared 2>&1)"; then
-                        log "OK [BPF]: оверлей /sys/fs/bpf/netd_shared активен (rbind, приватные карты: ${BPF_MOUNTED_MAPS})."
+                        log "OK [BPF]: оверлей /sys/fs/bpf/netd_shared активен (rbind, kept_live=[${BPF_KEPT_LIVE:-нет}], priv_created=[${BPF_MOUNTED_MAPS}])."
                         log "DAC BPF [после]: $(stat -c '%a %u:%g %n' /sys/fs/bpf/netd_shared/map_netd_configuration_map 2>/dev/null || echo N/A)"
                     else
                         log "ПРЕДУПРЕЖДЕНИЕ [BPF]: не удалось смонтировать оверлей /sys/fs/bpf/netd_shared: ${BPF_OVL_ERR:-ошибка}"
@@ -952,7 +974,8 @@ if [ -d /sys/fs/bpf/netd_shared ] && [ -x /data/local/tmp/gsi_bin/bpf_map_pin ];
                 log "ПРЕДУПРЕЖДЕНИЕ [BPF]: не удалось смонтировать tmpfs $BPF_STAGE: ${BPF_STAGE_ERR:-ошибка}"
             fi
         else
-            log "ПРЕДУПРЕЖДЕНИЕ [BPF]: не удалось создать ни одной приватной BPF-карты в $BPF_PRIV."
+            log "OK [BPF]: все целевые карты хоста доступны на чтение; оверлей не требуется (kept_live=[${BPF_KEPT_LIVE:-нет}])."
+            "$BB" umount -l "$BPF_PRIV" 2>/dev/null || true
         fi
     else
         log "ПРЕДУПРЕЖДЕНИЕ [BPF]: не удалось смонтировать приватный bpffs $BPF_PRIV: ${BPF_MNT_ERR:-ошибка}"
@@ -1031,10 +1054,31 @@ chmod 1777 /data/local/tmp 2>/dev/null || chmod 777 /data/local/tmp 2>/dev/null 
 HOST_BINDER="/dev/binderfs/binder"
 [ -e "$HOST_BINDER" ] || HOST_BINDER="/dev/binder"
 rm -f /data/local/tmp/gsi_bridge.log
-if [ -f "$LAZY_FILE" ]; then
-    "$BRIDGE_BIN" "$HOST_BINDER" "$BINDER_PRIV/binder" "$BRIDGE_READY" "$LAZY_FILE" > /data/local/tmp/gsi_bridge.log 2>&1 &
+# Определяем гостя HyperOS/MIUI по путям корневой ФС после pivot_root (без getprop)
+IS_MIUI_GUEST=0
+if [ -d /system/priv-app/MiuiSystemUI ] || \
+   [ -d /system_ext/priv-app/MiuiSystemUI ] || \
+   [ -d /product/priv-app/MiuiSystemUI ] || \
+   [ -d /system/priv-app/MiuiHome ] || \
+   [ -d /system_ext/priv-app/MiuiHome ] || \
+   [ -d /product/priv-app/MiuiHome ] || \
+   grep -qiE '^ro\.(mi\.os|miui)\.version' /system/build.prop 2>/dev/null; then
+    IS_MIUI_GUEST=1
+fi
+if [ "$IS_MIUI_GUEST" -eq 1 ]; then
+    log "Обнаружен гость HyperOS/MIUI: включаем --deny-camera для binder_bridge."
+    if [ -f "$LAZY_FILE" ]; then
+        "$BRIDGE_BIN" "$HOST_BINDER" "$BINDER_PRIV/binder" "$BRIDGE_READY" "$LAZY_FILE" --deny-camera > /data/local/tmp/gsi_bridge.log 2>&1 &
+    else
+        "$BRIDGE_BIN" "$HOST_BINDER" "$BINDER_PRIV/binder" "$BRIDGE_READY" --deny-camera > /data/local/tmp/gsi_bridge.log 2>&1 &
+    fi
 else
-    "$BRIDGE_BIN" "$HOST_BINDER" "$BINDER_PRIV/binder" "$BRIDGE_READY" > /data/local/tmp/gsi_bridge.log 2>&1 &
+    log "Гость не HyperOS/MIUI: запускаем binder_bridge без --deny-camera (media.camera доступен)."
+    if [ -f "$LAZY_FILE" ]; then
+        "$BRIDGE_BIN" "$HOST_BINDER" "$BINDER_PRIV/binder" "$BRIDGE_READY" "$LAZY_FILE" > /data/local/tmp/gsi_bridge.log 2>&1 &
+    else
+        "$BRIDGE_BIN" "$HOST_BINDER" "$BINDER_PRIV/binder" "$BRIDGE_READY" > /data/local/tmp/gsi_bridge.log 2>&1 &
+    fi
 fi
 BRIDGE_PID="$!"
 echo "$BRIDGE_PID" > /data/local/tmp/gsi_bridge.pid

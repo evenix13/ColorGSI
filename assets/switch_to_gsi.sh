@@ -418,8 +418,9 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                     /system/bin/svc power stayon true 2>/dev/null || true
                     /system/bin/settings put global device_provisioned 1 2>/dev/null || true
                     /system/bin/settings put secure user_setup_complete 1 2>/dev/null || true
-                    /system/bin/settings put system screen_brightness_mode 0 2>/dev/null || true
-                    /system/bin/settings put system screen_brightness 180 2>/dev/null || true
+                    timeout 5 /system/bin/settings put system screen_brightness_mode 0 2>/dev/null || true
+                    timeout 5 /system/bin/settings put system screen_brightness 180 2>/dev/null || true
+                    timeout 5 /system/bin/settings put system screen_brightness_float 0.7 2>/dev/null || true
                     /system/bin/settings put system screen_off_timeout 1800000 2>/dev/null || true
                     if timeout 5 /system/bin/pm list packages com.miui.home 2>/dev/null | grep -q "package:com.miui.home"; then
                         # Выдаём разрешение INPUT_CONSUMER и отключаем жест-навбар, чтобы NavStubView не падал в цикле
@@ -442,29 +443,35 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                     timeout 5 /system/bin/cmd power wakeup 2>/dev/null || timeout 5 /system/bin/input keyevent 224 2>/dev/null || true
                     timeout 5 /system/bin/settings put system screen_brightness_mode 0 2>/dev/null || true
                     timeout 5 /system/bin/settings put system screen_brightness 180 2>/dev/null || true
+                    timeout 5 /system/bin/settings put system screen_brightness_float 0.7 2>/dev/null || true
                     timeout 5 /system/bin/wm dismiss-keyguard 2>/dev/null || true
                 ' 2>/dev/null || true
 
-                # Прямое восстановление подсветки в sysfs-узле хоста, если она осталась < 200 (например 0)
-                HOST_BL_NODE="/sys/class/backlight/panel0-backlight/brightness"
-                HOST_BL_MAX_NODE="/sys/class/backlight/panel0-backlight/max_brightness"
-                if [ -r "$HOST_BL_NODE" ] && [ -w "$HOST_BL_NODE" ]; then
-                    cur_bl="$(cat "$HOST_BL_NODE" 2>/dev/null | tr -d '\r\n' || echo 0)"
+                # Прямое восстановление подсветки в sysfs-узле хоста через find_backlight_dir
+                HOST_BL_DIR="$(find_backlight_dir || true)"
+                if [ -n "$HOST_BL_DIR" ] && [ -r "$HOST_BL_DIR/brightness" ] && [ -w "$HOST_BL_DIR/brightness" ]; then
+                    max_bl="$(cat "$HOST_BL_DIR/max_brightness" 2>/dev/null | tr -d '\r\n' || echo 0)"
+                    case "$max_bl" in
+                        ''|*[!0-9]*) max_bl=0 ;;
+                    esac
+                    if [ "$max_bl" -ge 400 ]; then
+                        low_bl="$((max_bl / 8))"
+                        [ "$low_bl" -lt 200 ] && low_bl=200
+                        target_bl="$((max_bl * 7 / 10))"
+                    elif [ "$max_bl" -ge 16 ]; then
+                        low_bl="$((max_bl / 8))"
+                        target_bl="$((max_bl * 7 / 10))"
+                    else
+                        low_bl=200
+                        target_bl=1800
+                    fi
+                    cur_bl="$(cat "$HOST_BL_DIR/brightness" 2>/dev/null | tr -d '\r\n' || echo 0)"
                     case "$cur_bl" in
                         ''|*[!0-9]*) cur_bl=0 ;;
                     esac
-                    if [ "$cur_bl" -lt 200 ]; then
-                        max_bl="$(cat "$HOST_BL_MAX_NODE" 2>/dev/null | tr -d '\r\n' || echo 0)"
-                        case "$max_bl" in
-                            ''|*[!0-9]*) max_bl=0 ;;
-                        esac
-                        if [ "$max_bl" -ge 400 ]; then
-                            target_bl="$((max_bl / 2))"
-                        else
-                            target_bl=1800
-                        fi
-                        echo "$target_bl" > "$HOST_BL_NODE" 2>/dev/null || true
-                        echo "$(date '+%F %T') [activator] Подсветка восстановлена: ${cur_bl} -> ${target_bl} (max=${max_bl})" >> "$ACT_LOG"
+                    if [ "$cur_bl" -lt "$low_bl" ]; then
+                        echo "$target_bl" > "$HOST_BL_DIR/brightness" 2>/dev/null || true
+                        echo "$(date '+%F %T') [activator] Подсветка восстановлена ($HOST_BL_DIR): ${cur_bl} -> ${target_bl} (max=${max_bl}, low=${low_bl})" >> "$ACT_LOG"
                     fi
                 fi
                 echo "$(date '+%F %T') [activator] Готово: Home активирован! Собираем снимок UI-диагностики..." >> "$ACT_LOG"
@@ -488,6 +495,12 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                     timeout 5 "$BB" nsenter -t "$SS_PID" -m /system/bin/dumpsys window windows 2>/dev/null | grep -E 'Window #|mCurrentFocus|mFocusedApp|mStatusBar|isOnScreen|mViewVisibility' | head -n 60 || true
                     echo "--- Recent crashes / ActivityManager / SystemUI ---"
                     logcat -d -v time AndroidRuntime:E SystemUI:W ActivityManager:I WindowManager:W '*:E' ArtService:S Parcel:S SurfaceFlinger:S AudioSystem:S AudioSystem-JNI:S ANDR-PERF-LM:S bms_heating:S HWCLightSensor:S RadioServiceIndication:S horae:S qsap_server:S BTAudioLeAudioAIDL:S 2>/dev/null | tail -n 120 || true
+                    echo "--- Network diagnostics (read-only) ---"
+                    timeout 5 ip addr show wlan0 2>/dev/null || true
+                    timeout 5 ip route show table all 2>/dev/null | head -n 40 || true
+                    echo "net.dns1=$(timeout 5 getprop net.dns1 2>/dev/null || true)"
+                    echo "net.dns2=$(timeout 5 getprop net.dns2 2>/dev/null || true)"
+                    echo "captive_portal_mode=$(timeout 5 "$BB" nsenter -t "$SS_PID" -m /system/bin/sh -c 'if [ -s /data/local/tmp/gsi_classpath.rc ]; then while read -r kw k v; do [ "$kw" = "export" ] && [ -n "$k" ] && [ -n "$v" ] && export "$k=$v"; done < /data/local/tmp/gsi_classpath.rc; fi; /system/bin/settings get global captive_portal_mode' 2>/dev/null || timeout 5 settings get global captive_portal_mode 2>/dev/null || true)"
                 } > "$DIAG_LOG" 2>&1
 
                 # Останавливаем фоновый сбор boot logcat после снимка

@@ -58,6 +58,7 @@ static const char *CTX_NAME[2] = {"host", "guest"};
 static int g_fd[2] = {-1, -1};
 static uid_t g_host_uid = 0;
 static volatile int g_verbose = 0;
+static int g_deny_camera = 0;
 
 static void logf_(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void logf_(const char *fmt, ...) {
@@ -1175,9 +1176,6 @@ static const char *DENY[] = {
     "idmap",
     "media.codec",
     "media.metrics",
-    /* Изоляция хостового cameraserver: кросс-ROM несовместимость ABI ICameraService (NPE в TorchModeHelper на HyperOS 3) */
-    "media.camera",
-    "android.frameworks.cameraservice.service.",
     /* Защитные / служебные сервисы Oplus (realme / OPPO / OnePlus) */
     "oplus_recovery",
     "oplus_sec",
@@ -1213,6 +1211,12 @@ static const char *DENY[] = {
     NULL,
 };
 static int denied(const char *name) {
+    if (g_deny_camera &&
+        (!strcmp(name, "media.camera") ||
+         !strncmp(name, "android.frameworks.cameraservice.service.",
+                  strlen("android.frameworks.cameraservice.service.")))) {
+        return 1;
+    }
     for (int i = 0; DENY[i]; i++) {
         size_t n = strlen(DENY[i]);
         if (DENY[i][n - 1] == '.' ? !strncmp(name, DENY[i], n) : !strcmp(name, DENY[i])) return 1;
@@ -1487,12 +1491,14 @@ static int wait_for_sm(int ctx, int seconds) {
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s <host binder dev> <guest binder dev> <ready file> [-v]\n", argv[0]);
+        fprintf(stderr, "usage: %s <host binder dev> <guest binder dev> <ready file> [-v] [--deny-camera]\n", argv[0]);
         return 2;
     }
     for (int a = 4; a < argc; a++) {
         if (!strcmp(argv[a], "-v")) {
             g_verbose = 1;
+        } else if (!strcmp(argv[a], "--deny-camera")) {
+            g_deny_camera = 1;
         } else {
             // File with one on-demand host service name per line.
             FILE *lf = fopen(argv[a], "r");
@@ -1504,6 +1510,13 @@ int main(int argc, char **argv) {
             if (lf) fclose(lf);
             LOG("%zu on-demand host services listed", g_lazy.n);
         }
+    }
+    const char *deny_cam_env = getenv("GSI_DENY_CAMERA");
+    if (deny_cam_env && !strcmp(deny_cam_env, "1")) {
+        g_deny_camera = 1;
+    }
+    if (g_deny_camera) {
+        LOG("camera/torch services denied (--deny-camera / GSI_DENY_CAMERA=1)");
     }
     signal(SIGPIPE, SIG_IGN);
     // Игнорируем сигнал debuggerd (SIGRTMIN+3), чтобы статический мост не убивался
