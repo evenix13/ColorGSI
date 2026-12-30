@@ -276,7 +276,7 @@ for flat_src in "$ROOTFS_DIR"/system/apex/* "$ROOTFS_DIR"/system/system_ext/apex
         com.google.android.*)
             flat_short="${flat_clean#com.google.android.}"
             case "$flat_short" in
-                art|i18n|runtime|sdkext|conscrypt|tzdata|permission|wifi|tethering|mediaprovider|bt|btservices|nfcservices|extservices|cellbroadcast|adservices|appsearch|configinfrastructure|crashrecovery|devicelock|healthfitness|ipsec|media|media.swcodec|neuralnetworks|ondevicepersonalization|os.statsd|profiling|resolv|rkpd|scheduling|uwb)
+                art|i18n|runtime|sdkext|conscrypt|tzdata|permission|wifi|tethering|mediaprovider|bt|btservices|nfcservices|extservices|cellbroadcast|adservices|appsearch|configinfrastructure|crashrecovery|devicelock|healthfitness|ipsec|media|media.swcodec|media.extractor|adbd|compos|vndk.current|nfc|neuralnetworks|ondevicepersonalization|os.statsd|profiling|resolv|rkpd|scheduling|uwb)
                     flat_clean="com.android.${flat_short}"
                     ;;
             esac
@@ -310,7 +310,7 @@ for a in /apex/*; do
         com.google.android.*)
             host_short="${base_norm#com.google.android.}"
             case "$host_short" in
-                art|i18n|runtime|sdkext|conscrypt|tzdata|permission|wifi|tethering|mediaprovider|bt|btservices|nfcservices|extservices|cellbroadcast|adservices|appsearch|configinfrastructure|crashrecovery|devicelock|healthfitness|ipsec|media|media.swcodec|neuralnetworks|ondevicepersonalization|os.statsd|profiling|resolv|rkpd|scheduling|uwb)
+                art|i18n|runtime|sdkext|conscrypt|tzdata|permission|wifi|tethering|mediaprovider|bt|btservices|nfcservices|extservices|cellbroadcast|adservices|appsearch|configinfrastructure|crashrecovery|devicelock|healthfitness|ipsec|media|media.swcodec|media.extractor|adbd|compos|vndk.current|nfc|neuralnetworks|ondevicepersonalization|os.statsd|profiling|resolv|rkpd|scheduling|uwb)
                     base_norm="com.android.${host_short}"
                     ;;
             esac
@@ -1258,6 +1258,8 @@ chmod 771 /data/app /data/dalvik-cache /data/dalvik-cache/arm64 /data/system /da
     /data/misc/apexdata/com.android.wifi /data/misc/apexdata/com.android.permission \
     /data/misc/apexdata/com.android.appsearch /data/misc/apexdata/com.android.art 2>/dev/null || true
 chown 1000:1000 /data/anr /data/system /data/system_ce/0 /data/system_de/0 2>/dev/null || true
+chown 1000:1000 /data/miui /data/misc/miui /data/system/theme /data/system/theme_magic 2>/dev/null || true
+chmod 0771 /data/miui /data/misc/miui /data/system/theme /data/system/theme_magic 2>/dev/null || true
 chown -R 1000:1000 /data/misc/apexdata 2>/dev/null || true
 chown 1037:1037 /data/misc/shared_relro 2>/dev/null || true
 chmod 0771 /data/misc/shared_relro 2>/dev/null || true
@@ -1296,13 +1298,55 @@ if [ -x /apex/com.android.art/bin/artd ]; then
 fi
 sleep 1
 
-# Запуск гостевого SurfaceFlinger с жёстким перенаправлением вывода в /dev/null (защита /data от переполнения)
+# Запуск гостевого SurfaceFlinger с логированием в /data/local/tmp/gsi_sf.log и ожиданием регистрации
 if [ -x /system/bin/surfaceflinger ]; then
-    log "Запуск гостевого /system/bin/surfaceflinger (вывод -> /dev/null)..."
-    /system/bin/surfaceflinger > /dev/null 2>&1 &
-    echo "$!" > /data/local/tmp/gsi_sf.pid
-    log "Гостевой SurfaceFlinger PID=$!"
-    sleep 2
+    log "Запуск гостевого /system/bin/surfaceflinger (вывод -> /data/local/tmp/gsi_sf.log)..."
+    /system/bin/surfaceflinger > /data/local/tmp/gsi_sf.log 2>&1 &
+    SF_PID="$!"
+    echo "$SF_PID" > /data/local/tmp/gsi_sf.pid
+    log "Гостевой SurfaceFlinger PID=$SF_PID"
+
+    # Ожидаем регистрации гостевого SurfaceFlinger в servicemanager (без ложного срабатывания на "not found")
+    SF_READY=0
+    if [ -x /system/bin/service ]; then
+        SF_USE_USLEEP=0
+        if [ -n "${BB:-}" ] && [ -x "$BB" ]; then
+            SF_USE_USLEEP=1
+        fi
+        i=0
+        while [ "$i" -lt 10 ]; do
+            if ! kill -0 "$SF_PID" 2>/dev/null; then
+                break
+            fi
+            SVC_SF="$(/system/bin/service check SurfaceFlinger 2>/dev/null || true)"
+            case "$SVC_SF" in
+                *"not found"*) ;;
+                *"found"*)
+                    SF_READY=1
+                    break
+                    ;;
+            esac
+            i=$((i + 1))
+            if [ "$SF_USE_USLEEP" -eq 1 ]; then
+                if ! "$BB" usleep 200000 2>/dev/null; then
+                    SF_USE_USLEEP=0
+                    sleep 1
+                fi
+            else
+                sleep 1
+            fi
+        done
+    else
+        sleep 2
+        if kill -0 "$SF_PID" 2>/dev/null; then
+            SF_READY=1
+        fi
+    fi
+    if [ "$SF_READY" -eq 1 ]; then
+        log "OK: гостевой SurfaceFlinger зарегистрирован в servicemanager."
+    else
+        log "ПРЕДУПРЕЖДЕНИЕ: гостевой SurfaceFlinger (PID=$SF_PID) не готов (не фатально)."
+    fi
 fi
 
 # Запуск гостевой загрузочной анимации (чтобы сразу видеть старт GSI вместо лого ColorOS)

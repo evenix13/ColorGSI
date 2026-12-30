@@ -158,6 +158,9 @@ extract_oem_apexes() {
         [ -d "$ap_dir" ] || continue
         for ap_file in "$ap_dir"/com.xiaomi.*.apex "$ap_dir"/com.xiaomi.*.capex \
                        "$ap_dir"/com.miui.*.apex "$ap_dir"/com.miui.*.capex \
+                       "$ap_dir"/com.mi.*.apex "$ap_dir"/com.mi.*.capex \
+                       "$ap_dir"/com.hyper.*.apex "$ap_dir"/com.hyper.*.capex \
+                       "$ap_dir"/com.redmi.*.apex "$ap_dir"/com.redmi.*.capex \
                        "$ap_dir"/com.vivo.*.apex "$ap_dir"/com.vivo.*.capex \
                        "$ap_dir"/com.nothing.*.apex "$ap_dir"/com.nothing.*.capex \
                        "$ap_dir"/com.meizu.*.apex "$ap_dir"/com.meizu.*.capex \
@@ -171,6 +174,7 @@ extract_oem_apexes() {
             bname="$(basename "$ap_file")"
             aname="${bname%.capex}"
             aname="${aname%.apex}"
+            aname="${aname%%@*}"
             aname="${aname%_compressed}"
             out_img="$APEX_DIR/${aname}.img"
             [ -s "$out_img" ] && continue
@@ -342,6 +346,14 @@ if command -v chcon >/dev/null 2>&1; then
     chcon u:object_r:shared_relro_file:s0 "$GUEST_DATA_DIR/misc/shared_relro" 2>/dev/null || true
 fi
 
+# Не рекурсивная настройка владельца, прав и SELinux-меток для каталогов HyperOS/MIUI
+for d in miui misc/miui system/theme system/theme_magic; do
+    [ -d "$GUEST_DATA_DIR/$d" ] || continue
+    chown 1000:1000 "$GUEST_DATA_DIR/$d" 2>/dev/null || true
+    chmod 0771 "$GUEST_DATA_DIR/$d" 2>/dev/null || true
+    chcon u:object_r:system_data_file:s0 "$GUEST_DATA_DIR/$d" 2>/dev/null || true
+done
+
 # Самовосстановление UID уже существующих каталогов приложений и ART-профилей по packages.list
 if [ -r "$GUEST_DATA_DIR/system/packages.list" ]; then
     HEALED_UIDS=0
@@ -407,6 +419,16 @@ if [ -x "$SCRIPT_DIR/lmkd_stub" ]; then
     echo "[prepare] OK: гостевая заглушка lmkd_stub установлена в $BIN_DIR/lmkd_stub."
 else
     echo "[prepare] ПРЕДУПРЕЖДЕНИЕ: бинарник $SCRIPT_DIR/lmkd_stub не найден."
+fi
+
+if [ -x "$SCRIPT_DIR/bpf_map_pin" ]; then
+    rm -f "$BIN_DIR/bpf_map_pin"
+    cp -f "$SCRIPT_DIR/bpf_map_pin" "$BIN_DIR/bpf_map_pin"
+    chmod 755 "$BIN_DIR/bpf_map_pin"
+    chcon u:object_r:system_file:s0 "$BIN_DIR/bpf_map_pin" 2>/dev/null || true
+    echo "[prepare] OK: утилита bpf_map_pin установлена в $BIN_DIR/bpf_map_pin."
+else
+    echo "[prepare] ПРЕДУПРЕЖДЕНИЕ: бинарник $SCRIPT_DIR/bpf_map_pin не найден."
 fi
 
 if [ -f "$SCRIPT_DIR/BackToColorOS.apk" ]; then
