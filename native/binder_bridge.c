@@ -565,6 +565,84 @@ static uint32_t host_code(const struct binder_transaction_data *tr) {
     return tr->code;
 }
 
+#define DIAG_MAX_ENTRIES 64
+#define DIAG_MAX_LOGS 64
+
+typedef struct {
+    int used;
+    char desc[96];
+    uint32_t code;
+    uint32_t count;
+} diag_entry_t;
+
+static pthread_mutex_t g_diag_lock = PTHREAD_MUTEX_INITIALIZER;
+static diag_entry_t g_diag_tab[DIAG_MAX_ENTRIES];
+static uint32_t g_diag_logs = 0;
+
+static int diag_match_iface(const char *desc) {
+    return !strcmp(desc, "android.media.IAudioPolicyService") ||
+           strstr(desc, "soundtrigger") != NULL ||
+           strstr(desc, "SoundTrigger") != NULL ||
+           strstr(desc, "CaptureState") != NULL;
+}
+
+static int diag_read_iface_desc(const struct binder_transaction_data *tr, char *out, size_t outsz) {
+    if (!tr || !out || outsz == 0 || !tr->data.ptr.buffer || tr->data_size < 16) return 0;
+    rd_t r = {(const uint8_t *)(uintptr_t)tr->data.ptr.buffer, tr->data_size, 0, NULL, 0};
+    int32_t skip;
+    if (rd_i32(&r, &skip) || rd_i32(&r, &skip) || rd_i32(&r, &skip) || rd_str16(&r, out, outsz)) return 0;
+    return out[0] != 0;
+}
+
+static void diag_record_tx(const char *desc, uint32_t code, uint32_t flags,
+                           int st, int has_rep_i32, int32_t rep_i32) {
+    uint32_t cnt = 0;
+    int do_log = 0;
+
+    pthread_mutex_lock(&g_diag_lock);
+    if (g_diag_logs >= DIAG_MAX_LOGS) {
+        pthread_mutex_unlock(&g_diag_lock);
+        return;
+    }
+    int slot = -1;
+    for (int i = 0; i < DIAG_MAX_ENTRIES; i++) {
+        if (g_diag_tab[i].used && g_diag_tab[i].code == code && !strcmp(g_diag_tab[i].desc, desc)) {
+            slot = i;
+            break;
+        }
+        if (!g_diag_tab[i].used && slot < 0) slot = i;
+    }
+    if (slot < 0) {
+        pthread_mutex_unlock(&g_diag_lock);
+        return;
+    }
+    if (!g_diag_tab[slot].used) {
+        g_diag_tab[slot].used = 1;
+        snprintf(g_diag_tab[slot].desc, sizeof g_diag_tab[slot].desc, "%s", desc);
+        g_diag_tab[slot].code = code;
+        g_diag_tab[slot].count = 0;
+    }
+    cnt = ++g_diag_tab[slot].count;
+
+    int is_milestone = (cnt == 50u || cnt == 500u || (cnt >= 5000u && (cnt % 5000u) == 0u));
+    int is_first_nz_reply = (cnt == 1u && has_rep_i32 && rep_i32 != 0);
+    if (st != 0 || is_first_nz_reply || is_milestone) {
+        g_diag_logs++;
+        do_log = 1;
+    }
+    pthread_mutex_unlock(&g_diag_lock);
+
+    if (do_log) {
+        if (has_rep_i32) {
+            LOG("diag g->h desc=%s code=%u flags=0x%x st=%d rep_i32=%d n=%u",
+                desc, code, flags, st, rep_i32, cnt);
+        } else {
+            LOG("diag g->h desc=%s code=%u flags=0x%x st=%d rep_i32=na n=%u",
+                desc, code, flags, st, cnt);
+        }
+    }
+}
+
 static void handle_incoming(int ctx, struct binder_transaction_data *tr) {
     node_t *nd = (node_t *)(uintptr_t)tr->cookie;
     int oneway = tr->flags & TF_ONE_WAY;
@@ -660,6 +738,13 @@ static void handle_incoming(int ctx, struct binder_transaction_data *tr) {
     }
     if (ctx == GUEST) adopt_guest_socket(tr);
     int dst = nd->ctx;
+    char diag_desc[96] = {0};
+    int diag_hit = 0;
+    if (ctx == GUEST && dst == HOST &&
+        diag_read_iface_desc(tr, diag_desc, sizeof diag_desc) &&
+        diag_match_iface(diag_desc)) {
+        diag_hit = 1;
+    }
     pbuf_t out = {0};
     fdlist_t fds = {0};
     if (translate(ctx, tr, &out, &fds)) {
@@ -678,8 +763,12 @@ static void handle_incoming(int ctx, struct binder_transaction_data *tr) {
     close_fds(&fds);
     pb_free(&out);
     free_buffer(ctx, tr->data.ptr.buffer);
-    if (oneway) return;
+    if (oneway) {
+        if (diag_hit) diag_record_tx(diag_desc, code, flags, st, 0, 0);
+        return;
+    }
     if (st || !rep.ok) {
+        if (diag_hit) diag_record_tx(diag_desc, code, flags, st ? st : ST_FAILED_TRANSACTION, 0, 0);
         if (dst == GUEST && st != 0) {
             static int host_to_guest_err_logs = 0;
             if (__atomic_load_n(&host_to_guest_err_logs, __ATOMIC_RELAXED) < 32 &&
@@ -689,6 +778,15 @@ static void handle_incoming(int ctx, struct binder_transaction_data *tr) {
         }
         send_reply(ctx, NULL, 0, st ? st : ST_FAILED_TRANSACTION);
         return;
+    }
+    if (diag_hit) {
+        int has_rep_i32 = 0;
+        int32_t rep_i32 = 0;
+        if (rep.tr.data.ptr.buffer && rep.tr.data_size >= 4) {
+            memcpy(&rep_i32, (const void *)(uintptr_t)rep.tr.data.ptr.buffer, 4);
+            has_rep_i32 = 1;
+        }
+        diag_record_tx(diag_desc, code, flags, 0, has_rep_i32, rep_i32);
     }
     pbuf_t back = {0};
     fdlist_t fds2 = {0};
@@ -980,10 +1078,6 @@ static const char *DENY[] = {
     "idmap",
     "media.codec",
     "media.metrics",
-    "media.sound_trigger_hw",
-    "soundtrigger",
-    "soundtrigger_middleware",
-    "android.hardware.soundtrigger3.",
     /* Защитные / служебные сервисы Oplus (realme / OPPO / OnePlus) */
     "oplus_recovery",
     "oplus_sec",

@@ -203,7 +203,8 @@ if command -v logcat >/dev/null 2>&1; then
             Zygote:V Zygote64:V AndroidRuntime:E SystemServer:I PackageManager:W ActivityManager:I \
             Watchdog:I SystemUI:W WindowManager:W DisplayManagerService:W linker:E art:W \
             SurfaceFlinger:S AString:S libbinder.Parcel:S MediaCodecList:S ArtService:S Parcel:S \
-            AudioSystem:S AudioSystem-JNI:S \
+            AudioSystem:E AudioSystem-JNI:E \
+            ExternalCaptureStateTracker:V SoundTriggerMiddlewareService:I \
             ANDR-PERF-LM:S HWCLightSensor:S RadioServiceIndication:S horae:S qsap_server:S \
             bms_heating:S BTAudioLeAudioAIDL:S '*:E' \
             2>&1 | head -n 25000 > "$BOOT_LOGCAT_FILE"
