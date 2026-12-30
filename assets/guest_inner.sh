@@ -1644,6 +1644,20 @@ else
     log "OK: все свойства pm.dexopt.* уже заданы, значения по умолчанию не потребовались."
 fi
 
+# Для HyperOS/MIUI задаём ro.miui.product.home в памяти (только если пусто), чтобы включился MiuiHomeLauncherResOverlay.apk
+if [ "${IS_MIUI_GUEST:-0}" -eq 1 ]; then
+    _miui_home_cur="$(getprop ro.miui.product.home 2>/dev/null | tr -d '\r\n' || true)"
+    if [ -z "$_miui_home_cur" ]; then
+        if [ -x /data/local/tmp/gsi_bin/resetprop ]; then
+            /data/local/tmp/gsi_bin/resetprop -n ro.miui.product.home com.miui.home 2>/dev/null || \
+                resetprop -n ro.miui.product.home com.miui.home 2>/dev/null || true
+        else
+            resetprop -n ro.miui.product.home com.miui.home 2>/dev/null || true
+        fi
+        log "OK: установлено ro.miui.product.home=com.miui.home в памяти (для MiuiHomeLauncherResOverlay)."
+    fi
+fi
+
 # Удаление устаревших сокетов zygote/usap перед запуском гостевого zygote_exec
 log "Очистка устаревших сокетов /dev/socket/zygote и usap_pool_primary..."
 rm -f /dev/socket/zygote /dev/socket/usap_pool_primary 2>/dev/null || true
