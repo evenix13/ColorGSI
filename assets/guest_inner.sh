@@ -460,6 +460,10 @@ expose_missing_apex_apks() {
             log "ИНФО: пропуск APEX $apex_name (не требуется для запуска и требует APEX-подпись)"
             return 0
             ;;
+        com.android.cellbroadcast|com.google.android.cellbroadcast|com.android.cellbroadcastservice|com.google.android.cellbroadcastservice)
+            log "ИНФО: пропуск APEX $apex_name (может конфликтовать по подписи с android.uid.networkstack)"
+            return 0
+            ;;
     esac
     apex_root="$NEWROOT/apex/$apex_name"
     # Пропускаем, если этот APEX есть у хоста (тогда apexd сам передаст его в PackageManagerService)
