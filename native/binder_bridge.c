@@ -600,8 +600,15 @@ static pthread_mutex_t g_diag_lock = PTHREAD_MUTEX_INITIALIZER;
 static diag_entry_t g_diag_tab[DIAG_MAX_ENTRIES];
 static uint32_t g_diag_logs = 0;
 static uint32_t g_diag_st_logs = 0;
-static uint32_t g_aps_106_err_streak = 0;
-static int g_aps_106_stub = 0;
+typedef struct { uint32_t code; uint32_t err_streak; int stub; } aps_stub_slot_t;
+static aps_stub_slot_t g_aps_stubs[] = { {101u, 0u, 0}, {106u, 0u, 0} };
+
+static int aps_stub_slot_index(uint32_t code) {
+    for (size_t i = 0; i < sizeof(g_aps_stubs) / sizeof(g_aps_stubs[0]); i++) {
+        if (g_aps_stubs[i].code == code) return (int)i;
+    }
+    return -1;
+}
 
 static void send_ok_false_reply(int ctx) {
     pbuf_t okp = {0};
@@ -785,16 +792,25 @@ static void handle_incoming(int ctx, struct binder_transaction_data *tr) {
     if (ctx == GUEST) adopt_guest_socket(tr);
     int dst = nd->ctx;
     char diag_desc[96] = {0};
-    int diag_hit = 0;
-    if (ctx == GUEST && dst == HOST &&
-        diag_read_iface_desc(tr, diag_desc, sizeof diag_desc) &&
-        diag_match_iface(diag_desc)) {
-        diag_hit = 1;
+    int has_desc = (ctx == GUEST && dst == HOST &&
+                    diag_read_iface_desc(tr, diag_desc, sizeof diag_desc));
+    if (has_desc && !strcmp(diag_desc, "com.android.internal.net.IOemNetd")) {
+        static uint32_t oem_netd_logs = 0;
+        if (__atomic_load_n(&oem_netd_logs, __ATOMIC_RELAXED) < 8u &&
+            __atomic_fetch_add(&oem_netd_logs, 1u, __ATOMIC_RELAXED) < 8u) {
+            LOG("stubbed guest IOemNetd call code=%u flags=0x%x", tr->code, tr->flags);
+        }
+        free_buffer(ctx, tr->data.ptr.buffer);
+        if (!oneway) send_ok_false_reply(ctx);
+        return;
     }
-    int is_aps_106 = (ctx == GUEST && dst == HOST && !oneway && diag_hit &&
-                      tr->code == 106u && tr->offsets_size > 0 &&
-                      !strcmp(diag_desc, "android.media.IAudioPolicyService"));
-    if (is_aps_106 && __atomic_load_n(&g_aps_106_stub, __ATOMIC_ACQUIRE)) {
+    int diag_hit = (has_desc && diag_match_iface(diag_desc));
+    int aps_slot = (ctx == GUEST && dst == HOST && !oneway && diag_hit &&
+                    tr->offsets_size > 0 &&
+                    !strcmp(diag_desc, "android.media.IAudioPolicyService"))
+                   ? aps_stub_slot_index(tr->code)
+                   : -1;
+    if (aps_slot >= 0 && __atomic_load_n(&g_aps_stubs[aps_slot].stub, __ATOMIC_ACQUIRE)) {
         free_buffer(ctx, tr->data.ptr.buffer);
         send_ok_false_reply(ctx);
         return;
@@ -823,21 +839,22 @@ static void handle_incoming(int ctx, struct binder_transaction_data *tr) {
     }
     if (st || !rep.ok) {
         if (diag_hit) diag_record_tx(diag_desc, code, flags, st ? st : ST_FAILED_TRANSACTION, 0, 0);
-        if (is_aps_106 && st == -1) {
+        if (aps_slot >= 0 && st == -1) {
             int just_activated = 0;
             int stub_active = 0;
             pthread_mutex_lock(&g_diag_lock);
-            g_aps_106_err_streak++;
-            if (!g_aps_106_stub && g_aps_106_err_streak >= 3u) {
-                __atomic_store_n(&g_aps_106_stub, 1, __ATOMIC_RELEASE);
+            g_aps_stubs[aps_slot].err_streak++;
+            if (!g_aps_stubs[aps_slot].stub && g_aps_stubs[aps_slot].err_streak >= 3u) {
+                __atomic_store_n(&g_aps_stubs[aps_slot].stub, 1, __ATOMIC_RELEASE);
                 just_activated = 1;
                 stub_active = 1;
             } else {
-                stub_active = g_aps_106_stub;
+                stub_active = g_aps_stubs[aps_slot].stub;
             }
             pthread_mutex_unlock(&g_diag_lock);
             if (just_activated) {
-                LOG("diag stub: activated NO_ERROR+false for IAudioPolicyService code=106 after 3x st=-1");
+                LOG("diag stub: activated NO_ERROR+false for IAudioPolicyService code=%u after 3x st=-1",
+                    g_aps_stubs[aps_slot].code);
             }
             if (stub_active) {
                 send_ok_false_reply(ctx);
@@ -854,9 +871,9 @@ static void handle_incoming(int ctx, struct binder_transaction_data *tr) {
         send_reply(ctx, NULL, 0, st ? st : ST_FAILED_TRANSACTION);
         return;
     }
-    if (is_aps_106) {
+    if (aps_slot >= 0) {
         pthread_mutex_lock(&g_diag_lock);
-        if (!g_aps_106_stub) g_aps_106_err_streak = 0;
+        if (!g_aps_stubs[aps_slot].stub) g_aps_stubs[aps_slot].err_streak = 0;
         pthread_mutex_unlock(&g_diag_lock);
     }
     if (diag_hit) {
