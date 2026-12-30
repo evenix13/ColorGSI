@@ -482,7 +482,17 @@ static void stub_reply(int ctx, node_t *nd, struct binder_transaction_data *tr) 
         pb_i32(&p, nd->answer);
         send_reply(ctx, &p, 0, 0);
     } else {
-        VLOG("stub %s: refusing code %u", nd->stub, tr->code);
+        if (nd->stub && !strcmp(nd->stub, "android.hardware.boot.IBootControl")) {
+            static uint32_t boot_stub_logs = 0;
+            if (__atomic_load_n(&boot_stub_logs, __ATOMIC_RELAXED) < 8 &&
+                __atomic_fetch_add(&boot_stub_logs, 1, __ATOMIC_RELAXED) < 8) {
+                LOG("stub %s: refusing code %u", nd->stub, tr->code);
+            } else {
+                VLOG("stub %s: refusing code %u", nd->stub, tr->code);
+            }
+        } else {
+            VLOG("stub %s: refusing code %u", nd->stub, tr->code);
+        }
         send_reply(ctx, NULL, 0, ST_UNKNOWN_TRANSACTION);
     }
     pb_free(&p);
@@ -1184,6 +1194,7 @@ static int denied(const char *name) {
 static struct { const char *name; const char *iface; } STUBS[] = {
     {"android.hardware.weaver.IWeaver/default", "android.hardware.weaver.IWeaver"},
     {"android.hardware.authsecret.IAuthSecret/default", "android.hardware.authsecret.IAuthSecret"},
+    {"android.hardware.boot.IBootControl/default", "android.hardware.boot.IBootControl"},
 };
 
 typedef struct { names_t names; uint32_t *handles; } mirror_t;
