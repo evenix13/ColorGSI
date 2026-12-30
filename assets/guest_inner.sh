@@ -341,23 +341,6 @@ for a in /apex/*; do
 done
 log "Доподключено хостовых APEX-каталогов: $HOST_APEX_BOUND."
 
-# Удаление записей хостового com.google.android.cellbroadcast из приватной копии apex-info-list.xml,
-# если в госте уже смонтирован com.android.cellbroadcast (исключает Signature mismatch на HyperOS и др. GSI).
-if [ -f "$NEWROOT/apex/apex-info-list.xml" ] && \
-   { [ -e "$NEWROOT/apex/com.android.cellbroadcast/apex_manifest.pb" ] || \
-     [ -e "$NEWROOT/apex/com.android.cellbroadcast/apex_manifest.json" ]; } && \
-   grep -q 'com\.google\.android\.cellbroadcast' "$NEWROOT/apex/apex-info-list.xml" 2>/dev/null; then
-    _apex_xml_tmp="$NEWROOT/apex/apex-info-list.xml.tmp.$$"
-    if { grep -v 'com\.google\.android\.cellbroadcast' "$NEWROOT/apex/apex-info-list.xml" > "$_apex_xml_tmp" 2>/dev/null || true; } && \
-       [ -s "$_apex_xml_tmp" ]; then
-        chmod 644 "$_apex_xml_tmp" 2>/dev/null || true
-        mv -f "$_apex_xml_tmp" "$NEWROOT/apex/apex-info-list.xml" 2>/dev/null || rm -f "$_apex_xml_tmp" 2>/dev/null || true
-        log "ИНФО: удалены записи хостового com.google.android.cellbroadcast из apex-info-list.xml."
-    else
-        rm -f "$_apex_xml_tmp" 2>/dev/null || true
-    fi
-fi
-
 # Общая защита от дублей VINTF-манифестов между /apex/*/etc/vintf/*.xml и /system/etc/vintf/manifest/*.xml:
 # любой конфликт FqInstance в libvintf роняет загрузку всего framework-манифеста в servicemanager!
 EMPTY_VINTF="$STAGE_DIR/empty_vintf_manifest.xml"
