@@ -111,6 +111,9 @@ if [ -n "$PIDS_TO_KILL" ]; then
     done
 fi
 
+# Делаем лог-файлы доступными для чтения без root (adb pull)
+chmod 644 /data/local/tmp/gsi_crash_log.txt* 2>/dev/null || true
+
 # 2. Завершение оставшихся процессов контейнера GSI по отличному от хоста mount namespace (/proc/<pid>/ns/mnt)
 echo "[return] Поиск и остановка процессов контейнера GSI (по mount namespace)..."
 HOST_MNT_NS="$(readlink /proc/1/ns/mnt 2>/dev/null || true)"

@@ -488,7 +488,9 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                     /system/bin/settings put system screen_off_timeout 1800000 2>/dev/null || true
                     if timeout 5 /system/bin/pm list packages com.miui.home 2>/dev/null | grep -qx "package:com.miui.home"; then
                         # Выдаём разрешение INPUT_CONSUMER; жесты включаем только при успехе, иначе защита от краш-лупа NavStubView
-                        if timeout 5 /system/bin/pm grant com.miui.home android.permission.INPUT_CONSUMER 2>/dev/null; then
+                        ic_rc=0
+                        ic_out="$(timeout 5 /system/bin/pm grant com.miui.home android.permission.INPUT_CONSUMER 2>&1)" || ic_rc=$?
+                        if [ "$ic_rc" -eq 0 ]; then
                             timeout 5 /system/bin/cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural 2>/dev/null || true
                             timeout 5 /system/bin/settings put global force_fsg_nav_bar 1 2>/dev/null || true
                             timeout 5 /system/bin/settings put secure navigation_mode 2 2>/dev/null || true
@@ -497,7 +499,7 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                             timeout 5 /system/bin/cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.threebutton 2>/dev/null || timeout 5 /system/bin/cmd overlay disable com.android.internal.systemui.navbar.gestural 2>/dev/null || true
                             timeout 5 /system/bin/settings put global force_fsg_nav_bar 0 2>/dev/null || true
                             timeout 5 /system/bin/settings put secure navigation_mode 0 2>/dev/null || true
-                            echo "[activator] ВНИМАНИЕ: HyperOS: не удалось выдать INPUT_CONSUMER, оставлена кнопочная навигация"
+                            echo "[activator] ВНИМАНИЕ: HyperOS: не удалось выдать INPUT_CONSUMER (rc=${ic_rc}, ${ic_out:-empty}), оставлена кнопочная навигация"
                         fi
                         # Отключаем FallbackHome, чтобы окно «Just a sec...» не перекрывало рабочий стол HyperOS
                         timeout 5 /system/bin/pm disable --user 0 com.android.settings/.FallbackHome 2>/dev/null || true
@@ -606,6 +608,9 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                         echo "screen_brightness_float=$(timeout 5 /system/bin/settings get system screen_brightness_float 2>/dev/null || true)"
                         echo "pkg_backtocoloros=$(timeout 5 /system/bin/pm list packages com.realme.backtocoloros 2>/dev/null || true)"
                         echo "resolve_backtocoloros=$(timeout 5 /system/bin/pm resolve-activity --brief com.realme.backtocoloros 2>/dev/null || true)"
+                        echo "miui_home_perm=$(timeout 5 /system/bin/dumpsys package com.miui.home 2>/dev/null | grep -E "INPUT_CONSUMER|pkgFlags" | head -n 10 || true)"
+                        echo "--- Display brightness state ---"
+                        timeout 5 /system/bin/dumpsys display 2>/dev/null | grep -E "mScreenBrightness|mBrightnessState|mActualBrightness|mDisplayBrightnessController" | head -n 20 || true
                     ' 2>/dev/null || true
                 } > "$DIAG_LOG" 2>&1
 
@@ -618,6 +623,8 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                 # Лёгкий ограниченный вотчер крашей (клавиатура, SystemUI, WM, AndroidRuntime)
                 if command -v logcat >/dev/null 2>&1; then
                     rm -f /data/local/tmp/gsi_crash_log.txt /data/local/tmp/gsi_crash_log.txt.1 2>/dev/null || true
+                    : > /data/local/tmp/gsi_crash_log.txt 2>/dev/null || true
+                    chmod 644 /data/local/tmp/gsi_crash_log.txt 2>/dev/null || true
                     logcat -v time -r 1024 -n 1 -f /data/local/tmp/gsi_crash_log.txt \
                         AndroidRuntime:E libc:F DEBUG:F art:F \
                         'InputMethod*:W' InputMethodManagerService:W \
