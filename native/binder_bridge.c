@@ -566,24 +566,31 @@ static uint32_t host_code(const struct binder_transaction_data *tr) {
 }
 
 #define DIAG_MAX_ENTRIES 64
-#define DIAG_MAX_LOGS 64
+#define DIAG_MAX_LOGS 128
+#define DIAG_MAX_ST_LOGS 64
 
 typedef struct {
     int used;
     char desc[96];
     uint32_t code;
     uint32_t count;
+    int logged_err;
 } diag_entry_t;
 
 static pthread_mutex_t g_diag_lock = PTHREAD_MUTEX_INITIALIZER;
 static diag_entry_t g_diag_tab[DIAG_MAX_ENTRIES];
 static uint32_t g_diag_logs = 0;
+static uint32_t g_diag_st_logs = 0;
+
+static int diag_is_soundtrigger(const char *desc) {
+    return strstr(desc, "soundtrigger") != NULL ||
+           strstr(desc, "SoundTrigger") != NULL ||
+           strstr(desc, "CaptureState") != NULL;
+}
 
 static int diag_match_iface(const char *desc) {
     return !strcmp(desc, "android.media.IAudioPolicyService") ||
-           strstr(desc, "soundtrigger") != NULL ||
-           strstr(desc, "SoundTrigger") != NULL ||
-           strstr(desc, "CaptureState") != NULL;
+           diag_is_soundtrigger(desc);
 }
 
 static int diag_read_iface_desc(const struct binder_transaction_data *tr, char *out, size_t outsz) {
@@ -600,10 +607,6 @@ static void diag_record_tx(const char *desc, uint32_t code, uint32_t flags,
     int do_log = 0;
 
     pthread_mutex_lock(&g_diag_lock);
-    if (g_diag_logs >= DIAG_MAX_LOGS) {
-        pthread_mutex_unlock(&g_diag_lock);
-        return;
-    }
     int slot = -1;
     for (int i = 0; i < DIAG_MAX_ENTRIES; i++) {
         if (g_diag_tab[i].used && g_diag_tab[i].code == code && !strcmp(g_diag_tab[i].desc, desc)) {
@@ -621,14 +624,28 @@ static void diag_record_tx(const char *desc, uint32_t code, uint32_t flags,
         snprintf(g_diag_tab[slot].desc, sizeof g_diag_tab[slot].desc, "%s", desc);
         g_diag_tab[slot].code = code;
         g_diag_tab[slot].count = 0;
+        g_diag_tab[slot].logged_err = 0;
     }
     cnt = ++g_diag_tab[slot].count;
 
-    int is_milestone = (cnt == 50u || cnt == 500u || (cnt >= 5000u && (cnt % 5000u) == 0u));
+    int is_first_err = (st != 0 && !g_diag_tab[slot].logged_err);
     int is_first_nz_reply = (cnt == 1u && has_rep_i32 && rep_i32 != 0);
-    if (st != 0 || is_first_nz_reply || is_milestone) {
-        g_diag_logs++;
-        do_log = 1;
+    int is_milestone = (cnt == 50u || cnt == 500u || (cnt >= 5000u && (cnt % 5000u) == 0u));
+    if (is_first_err || is_first_nz_reply || is_milestone) {
+        if (diag_is_soundtrigger(desc)) {
+            if (g_diag_st_logs < DIAG_MAX_ST_LOGS) {
+                g_diag_st_logs++;
+                do_log = 1;
+            }
+        } else {
+            if (g_diag_logs < DIAG_MAX_LOGS) {
+                g_diag_logs++;
+                do_log = 1;
+            }
+        }
+        if (is_first_err) {
+            g_diag_tab[slot].logged_err = 1;
+        }
     }
     pthread_mutex_unlock(&g_diag_lock);
 
