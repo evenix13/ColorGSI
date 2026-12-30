@@ -471,22 +471,50 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                     /system/bin/settings put global device_provisioned 1 2>/dev/null || true
                     /system/bin/settings put secure user_setup_complete 1 2>/dev/null || true
                     timeout 5 /system/bin/settings put system screen_brightness_mode 0 2>/dev/null || true
-                    timeout 5 /system/bin/settings put system screen_brightness 180 2>/dev/null || true
-                    timeout 5 /system/bin/settings put system screen_brightness_float 0.7 2>/dev/null || true
+                    timeout 5 /system/bin/settings put system screen_brightness_adaptive_sleep 0 2>/dev/null || true
+                    cur_sb="$(timeout 5 /system/bin/settings get system screen_brightness 2>/dev/null | tr -d "\r\n")"
+                    case "$cur_sb" in
+                        ""|*[!0-9]*)
+                            timeout 5 /system/bin/settings put system screen_brightness 180 2>/dev/null || true
+                            timeout 5 /system/bin/settings put system screen_brightness_float 0.7 2>/dev/null || true
+                            ;;
+                        *)
+                            if [ "$cur_sb" -lt 30 ]; then
+                                timeout 5 /system/bin/settings put system screen_brightness 180 2>/dev/null || true
+                                timeout 5 /system/bin/settings put system screen_brightness_float 0.7 2>/dev/null || true
+                            fi
+                            ;;
+                    esac
                     /system/bin/settings put system screen_off_timeout 1800000 2>/dev/null || true
                     if timeout 5 /system/bin/pm list packages com.miui.home 2>/dev/null | grep -qx "package:com.miui.home"; then
-                        # Выдаём разрешение INPUT_CONSUMER и отключаем жест-навбар, чтобы NavStubView не падал в цикле
-                        timeout 5 /system/bin/pm grant com.miui.home android.permission.INPUT_CONSUMER 2>/dev/null || true
-                        timeout 5 /system/bin/settings put global force_fsg_nav_bar 0 2>/dev/null || true
-                        timeout 5 /system/bin/settings put secure navigation_mode 0 2>/dev/null || true
+                        # Выдаём разрешение INPUT_CONSUMER; жесты включаем только при успехе, иначе защита от краш-лупа NavStubView
+                        if timeout 5 /system/bin/pm grant com.miui.home android.permission.INPUT_CONSUMER 2>/dev/null; then
+                            timeout 5 /system/bin/cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural 2>/dev/null || true
+                            timeout 5 /system/bin/settings put global force_fsg_nav_bar 1 2>/dev/null || true
+                            timeout 5 /system/bin/settings put secure navigation_mode 2 2>/dev/null || true
+                            echo "[activator] HyperOS: INPUT_CONSUMER выдан, жест-навигация включена"
+                        else
+                            timeout 5 /system/bin/cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.threebutton 2>/dev/null || timeout 5 /system/bin/cmd overlay disable com.android.internal.systemui.navbar.gestural 2>/dev/null || true
+                            timeout 5 /system/bin/settings put global force_fsg_nav_bar 0 2>/dev/null || true
+                            timeout 5 /system/bin/settings put secure navigation_mode 0 2>/dev/null || true
+                            echo "[activator] ВНИМАНИЕ: HyperOS: не удалось выдать INPUT_CONSUMER, оставлена кнопочная навигация"
+                        fi
                         # Отключаем FallbackHome, чтобы окно «Just a sec...» не перекрывало рабочий стол HyperOS
                         timeout 5 /system/bin/pm disable --user 0 com.android.settings/.FallbackHome 2>/dev/null || true
                         timeout 5 /system/bin/cmd package set-home-activity com.miui.home/.launcher.Launcher 2>/dev/null || true
-                        # Явно запускаем лаунчер, чтобы сразу заменить FallbackHome после сброса force_fsg_nav_bar
+                        # Явно запускаем лаунчер, чтобы сразу заменить FallbackHome после настройки навигации
                         timeout 5 /system/bin/am start -n com.miui.home/.launcher.Launcher 2>/dev/null || true
                     else
                         /system/bin/cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural 2>/dev/null || true
                         /system/bin/settings put secure navigation_mode 2 2>/dev/null || true
+                    fi
+                    if ! timeout 5 /system/bin/pm list packages com.realme.backtocoloros 2>/dev/null | grep -qx "package:com.realme.backtocoloros"; then
+                        if [ -s /data/local/tmp/gsi_bin/BackToColorOS.apk ]; then
+                            echo "[activator] BackToColorOS отсутствует, выполняем резервную установку..."
+                            timeout 15 /system/bin/pm install -r --user 0 /data/local/tmp/gsi_bin/BackToColorOS.apk 2>&1 || true
+                        else
+                            echo "[activator] ВНИМАНИЕ: BackToColorOS отсутствует и APK не найден в /data/local/tmp/gsi_bin/"
+                        fi
                     fi
                     /system/bin/settings put global adb_enabled 1 2>/dev/null || true
                     /system/bin/locksettings set-disabled true 2>/dev/null || true
@@ -497,13 +525,11 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                     sleep 1
                     /system/bin/am start -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null || true
                     /system/bin/sm mount "emulated;0" 2>/dev/null || true
-                    # Пробуждение экрана и фиксация ручной яркости сразу после активации Home
+                    # Пробуждение экрана и снятие экрана блокировки сразу после активации Home
                     timeout 5 /system/bin/cmd power wakeup 2>/dev/null || timeout 5 /system/bin/input keyevent 224 2>/dev/null || true
                     timeout 5 /system/bin/settings put system screen_brightness_mode 0 2>/dev/null || true
-                    timeout 5 /system/bin/settings put system screen_brightness 180 2>/dev/null || true
-                    timeout 5 /system/bin/settings put system screen_brightness_float 0.7 2>/dev/null || true
                     timeout 5 /system/bin/wm dismiss-keyguard 2>/dev/null || true
-                ' 2>/dev/null || true
+                ' >> "$ACT_LOG" 2>&1 || true
 
                 # Прямое восстановление подсветки в sysfs-узле хоста через find_backlight_dir
                 HOST_BL_DIR="$(find_backlight_dir || true)"
@@ -563,6 +589,24 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                     echo "captive_portal_mode=$(timeout 5 "$BB" nsenter -t "$SS_PID" -m /system/bin/sh -c 'if [ -s /data/local/tmp/gsi_classpath.rc ]; then while read -r kw k v; do [ "$kw" = "export" ] && [ -n "$k" ] && [ -n "$v" ] && export "$k=$v"; done < /data/local/tmp/gsi_classpath.rc; fi; /system/bin/settings get global captive_portal_mode' 2>/dev/null || timeout 5 settings get global captive_portal_mode 2>/dev/null || true)"
                     echo "--- Connectivity service ---"
                     (timeout 5 "$BB" nsenter -t "$SS_PID" -m /system/bin/dumpsys connectivity 2>/dev/null || timeout 5 dumpsys connectivity 2>/dev/null || true) | head -n 60 || true
+                    echo "--- Navigation / Brightness / BackToColorOS ---"
+                    timeout 10 "$BB" nsenter -t "$SS_PID" -m /system/bin/sh -c '
+                        [ -f /data/local/tmp/gsi_bridge_ready ] || exit 1
+                        [ -z "$(ls -A /dev/block 2>/dev/null)" ] || exit 1
+                        if [ -s /data/local/tmp/gsi_classpath.rc ]; then
+                            while read -r kw k v; do
+                                [ "$kw" = "export" ] && [ -n "$k" ] && [ -n "$v" ] && export "$k=$v"
+                            done < /data/local/tmp/gsi_classpath.rc
+                        fi
+                        echo "force_fsg_nav_bar=$(timeout 5 /system/bin/settings get global force_fsg_nav_bar 2>/dev/null || true)"
+                        echo "navigation_mode=$(timeout 5 /system/bin/settings get secure navigation_mode 2>/dev/null || true)"
+                        echo "screen_brightness_mode=$(timeout 5 /system/bin/settings get system screen_brightness_mode 2>/dev/null || true)"
+                        echo "screen_brightness_adaptive_sleep=$(timeout 5 /system/bin/settings get system screen_brightness_adaptive_sleep 2>/dev/null || true)"
+                        echo "screen_brightness=$(timeout 5 /system/bin/settings get system screen_brightness 2>/dev/null || true)"
+                        echo "screen_brightness_float=$(timeout 5 /system/bin/settings get system screen_brightness_float 2>/dev/null || true)"
+                        echo "pkg_backtocoloros=$(timeout 5 /system/bin/pm list packages com.realme.backtocoloros 2>/dev/null || true)"
+                        echo "resolve_backtocoloros=$(timeout 5 /system/bin/pm resolve-activity --brief com.realme.backtocoloros 2>/dev/null || true)"
+                    ' 2>/dev/null || true
                 } > "$DIAG_LOG" 2>&1
 
                 # Останавливаем фоновый сбор boot logcat после снимка
@@ -570,6 +614,16 @@ sw_log "Контейнер GSI запущен (host PID=$CONTAINER_PID)."
                     bl_pid="$(cat "$BOOT_LOGCAT_PID" 2>/dev/null | tr -d '\r\n' || true)"
                     [ -n "$bl_pid" ] && kill -TERM "$bl_pid" 2>/dev/null || true
                     rm -f "$BOOT_LOGCAT_PID"
+                fi
+                # Лёгкий ограниченный вотчер крашей (клавиатура, SystemUI, WM, AndroidRuntime)
+                if command -v logcat >/dev/null 2>&1; then
+                    rm -f /data/local/tmp/gsi_crash_log.txt /data/local/tmp/gsi_crash_log.txt.1 2>/dev/null || true
+                    logcat -v time -r 1024 -n 1 -f /data/local/tmp/gsi_crash_log.txt \
+                        AndroidRuntime:E libc:F DEBUG:F art:F \
+                        'InputMethod*:W' InputMethodManagerService:W \
+                        SystemUI:E WindowManager:E '*:F' \
+                        </dev/null >/dev/null 2>&1 &
+                    echo "$!" > "$BOOT_LOGCAT_PID"
                 fi
                 exit 0
             fi

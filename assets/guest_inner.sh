@@ -710,22 +710,35 @@ fi
 
 # Инъекция системного приложения «Back to ColorOS» прямо в лаунчер гостевого GSI
 BACK_APK="$STAGE_DIR/scripts/BackToColorOS.apk"
-[ -f "$BACK_APK" ] || BACK_APK="$BIN_DIR/BackToColorOS.apk"
-if [ -f "$BACK_APK" ]; then
+[ -s "$BACK_APK" ] || BACK_APK="$BIN_DIR/BackToColorOS.apk"
+BACK_INJECTED=0
+if [ -s "$BACK_APK" ]; then
     for base_pair in "system/system_ext:/system_ext" "system/product:/product" "system_ext:/system_ext" "product:/product" "system:/system"; do
         bp="${base_pair%%:*}"
         rp="${base_pair##*:}"
         if [ -d "$ROOTFS_DIR/$bp/app" ] && [ -d "$NEWROOT/$bp/app" ]; then
             if ensure_writable_sysdir "$ROOTFS_DIR/$bp/app" "$NEWROOT/$bp/app"; then
-                mkdir -p "$NEWROOT/$bp/app/BackToColorOS"
-                cp -f "$BACK_APK" "$NEWROOT/$bp/app/BackToColorOS/BackToColorOS.apk" 2>/dev/null || true
-                chmod 755 "$NEWROOT/$bp/app/BackToColorOS" 2>/dev/null || true
-                chmod 644 "$NEWROOT/$bp/app/BackToColorOS/BackToColorOS.apk" 2>/dev/null || true
-                log "OK: приложение Back to ColorOS внедрено -> $rp/app/BackToColorOS/BackToColorOS.apk"
+                if mkdir -p "$NEWROOT/$bp/app/BackToColorOS" 2>/dev/null \
+                    && cp -f "$BACK_APK" "$NEWROOT/$bp/app/BackToColorOS/BackToColorOS.apk" 2>/dev/null \
+                    && [ -s "$NEWROOT/$bp/app/BackToColorOS/BackToColorOS.apk" ]; then
+                    chmod 755 "$NEWROOT/$bp/app/BackToColorOS" 2>/dev/null || true
+                    chmod 644 "$NEWROOT/$bp/app/BackToColorOS/BackToColorOS.apk" 2>/dev/null || true
+                    BACK_INJECTED=1
+                    log "OK: приложение Back to ColorOS внедрено -> $rp/app/BackToColorOS/BackToColorOS.apk"
+                    break
+                else
+                    log "WARN: не удалось скопировать BackToColorOS.apk в $rp/app/BackToColorOS, пробуем следующий каталог"
+                fi
+            else
+                log "WARN: каталог $rp/app недоступен для записи, пробуем следующий"
             fi
-            break
         fi
     done
+    if [ "$BACK_INJECTED" -ne 1 ]; then
+        log "WARN: не удалось внедрить BackToColorOS.apk ни в один системный каталог app"
+    fi
+else
+    log "WARN: BackToColorOS.apk не найден или пуст ($STAGE_DIR/scripts/BackToColorOS.apk, $BIN_DIR/BackToColorOS.apk)"
 fi
 
 # Строгая изоляция данных гостя (по умолчанию активна): монтируем исключительно $GUEST_DATA_DIR в /data
@@ -776,6 +789,18 @@ for helper in lazy_services.txt noop_true fix_app_dirs.sh ensure_app_storage.sh;
         chmod 755 "$NEWROOT/data/local/tmp/gsi_bin/$helper"
     fi
 done
+# Резервная копия BackToColorOS.apk для fallback-установки через pm install в switch_to_gsi.sh
+if [ -s "$BACK_APK" ]; then
+    mkdir -p "$NEWROOT/data/local/tmp/gsi_bin"
+    rm -f "$NEWROOT/data/local/tmp/gsi_bin/BackToColorOS.apk"
+    if cp -f "$BACK_APK" "$NEWROOT/data/local/tmp/gsi_bin/BackToColorOS.apk" 2>/dev/null \
+        && [ -s "$NEWROOT/data/local/tmp/gsi_bin/BackToColorOS.apk" ]; then
+        chmod 644 "$NEWROOT/data/local/tmp/gsi_bin/BackToColorOS.apk" 2>/dev/null || true
+        log "OK: резервная копия BackToColorOS.apk сохранена в /data/local/tmp/gsi_bin/BackToColorOS.apk"
+    else
+        log "WARN: не удалось сохранить резервную копию BackToColorOS.apk в /data/local/tmp/gsi_bin/"
+    fi
+fi
 
 # ЖЁСТКАЯ ЗАЩИТА РАЗДЕЛОВ ХОСТА И СОКЕТОВ:
 # 1) Перекрываем /dev/block и /dev/bsg полностью пустым read-only tmpfs (гость не видит misc, userdata, dm-*, UFS;
