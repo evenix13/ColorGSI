@@ -581,6 +581,16 @@ static pthread_mutex_t g_diag_lock = PTHREAD_MUTEX_INITIALIZER;
 static diag_entry_t g_diag_tab[DIAG_MAX_ENTRIES];
 static uint32_t g_diag_logs = 0;
 static uint32_t g_diag_st_logs = 0;
+static uint32_t g_aps_106_err_streak = 0;
+static int g_aps_106_stub = 0;
+
+static void send_ok_false_reply(int ctx) {
+    pbuf_t okp = {0};
+    pb_i32(&okp, 0);
+    pb_i32(&okp, 0);
+    send_reply(ctx, &okp, 0, 0);
+    pb_free(&okp);
+}
 
 static int diag_is_soundtrigger(const char *desc) {
     return strstr(desc, "soundtrigger") != NULL ||
@@ -762,6 +772,14 @@ static void handle_incoming(int ctx, struct binder_transaction_data *tr) {
         diag_match_iface(diag_desc)) {
         diag_hit = 1;
     }
+    int is_aps_106 = (ctx == GUEST && dst == HOST && !oneway && diag_hit &&
+                      tr->code == 106u && tr->offsets_size > 0 &&
+                      !strcmp(diag_desc, "android.media.IAudioPolicyService"));
+    if (is_aps_106 && __atomic_load_n(&g_aps_106_stub, __ATOMIC_ACQUIRE)) {
+        free_buffer(ctx, tr->data.ptr.buffer);
+        send_ok_false_reply(ctx);
+        return;
+    }
     pbuf_t out = {0};
     fdlist_t fds = {0};
     if (translate(ctx, tr, &out, &fds)) {
@@ -786,6 +804,27 @@ static void handle_incoming(int ctx, struct binder_transaction_data *tr) {
     }
     if (st || !rep.ok) {
         if (diag_hit) diag_record_tx(diag_desc, code, flags, st ? st : ST_FAILED_TRANSACTION, 0, 0);
+        if (is_aps_106 && st == -1) {
+            int just_activated = 0;
+            int stub_active = 0;
+            pthread_mutex_lock(&g_diag_lock);
+            g_aps_106_err_streak++;
+            if (!g_aps_106_stub && g_aps_106_err_streak >= 3u) {
+                __atomic_store_n(&g_aps_106_stub, 1, __ATOMIC_RELEASE);
+                just_activated = 1;
+                stub_active = 1;
+            } else {
+                stub_active = g_aps_106_stub;
+            }
+            pthread_mutex_unlock(&g_diag_lock);
+            if (just_activated) {
+                LOG("diag stub: activated NO_ERROR+false for IAudioPolicyService code=106 after 3x st=-1");
+            }
+            if (stub_active) {
+                send_ok_false_reply(ctx);
+                return;
+            }
+        }
         if (dst == GUEST && st != 0) {
             static int host_to_guest_err_logs = 0;
             if (__atomic_load_n(&host_to_guest_err_logs, __ATOMIC_RELAXED) < 32 &&
@@ -795,6 +834,11 @@ static void handle_incoming(int ctx, struct binder_transaction_data *tr) {
         }
         send_reply(ctx, NULL, 0, st ? st : ST_FAILED_TRANSACTION);
         return;
+    }
+    if (is_aps_106) {
+        pthread_mutex_lock(&g_diag_lock);
+        if (!g_aps_106_stub) g_aps_106_err_streak = 0;
+        pthread_mutex_unlock(&g_diag_lock);
     }
     if (diag_hit) {
         int has_rep_i32 = 0;
